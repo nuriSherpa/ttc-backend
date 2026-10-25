@@ -790,29 +790,35 @@ fn make_walk_only_journey(
     let detour = breakdown.detour_factor.unwrap_or(1.30);
     let straight = if detour > 0.0 { walk_m / detour } else { walk_m };
 
+    let walk_leg = WalkLeg {
+        walk_kind: WalkKind::Destination,
+        from: Location {
+            lat: origin.lat,
+            lon: origin.lon,
+            label: "Origin".into(),
+            stop_id: None,
+        },
+        to: Location {
+            lat: dest.lat,
+            lon: dest.lon,
+            label: "Destination".into(),
+            stop_id: None,
+        },
+        depart_at,
+        arrive_at,
+        duration_s: walk_s,
+        distance_m: walk_m,
+        distance_m_straight: straight,
+        detour_factor: detour,
+        breakdown: Some(breakdown),
+        // Walk-only journeys have no OSM path — straight line is the route.
+        shape: None,
+        flags: None,
+        unreliable_pct: None,
+    };
+
     JourneyResponse {
-        legs: vec![ResponseLeg::Walk(WalkLeg {
-            walk_kind: WalkKind::Destination,
-            from: Location {
-                lat: origin.lat,
-                lon: origin.lon,
-                label: "Origin".into(),
-                stop_id: None,
-            },
-            to: Location {
-                lat: dest.lat,
-                lon: dest.lon,
-                label: "Destination".into(),
-                stop_id: None,
-            },
-            depart_at,
-            arrive_at,
-            duration_s: walk_s,
-            distance_m: walk_m,
-            distance_m_straight: straight,
-            detour_factor: detour,
-            breakdown: Some(breakdown),
-        })],
+        legs: vec![ResponseLeg::Walk(walk_leg)],
         depart_at,
         arrive_at,
         total_seconds: walk_s,
@@ -823,6 +829,8 @@ fn make_walk_only_journey(
         num_transfers: 0,
         real_transfers: 0,
         waypoint_arrivals: vec![],
+        // No shape data — frontend draws the straight line.
+        geometry: vec![],
     }
 }
 

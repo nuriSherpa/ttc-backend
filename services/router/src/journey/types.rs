@@ -44,6 +44,12 @@ pub struct JourneyResponse {
 
     /// Empty until Layer 6.5 (waypoints).
     pub waypoint_arrivals: Vec<WaypointArrival>,
+
+    /// Whole-route polyline: all leg shapes concatenated in order.
+    /// Empty vec means no shape data — frontend can fall back to
+    /// drawing straight lines between leg endpoints.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub geometry: Vec<[f64; 2]>,
 }
 
 /// One leg of the journey, tagged with `"kind"` in JSON.
@@ -82,6 +88,22 @@ pub struct WalkLeg {
     /// Transfer walks are derived from `transfer_table` and carry `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breakdown: Option<WalkBreakdown>,
+
+    /// OSM polyline [[lat, lon], ...]. Populated for transfer walks
+    /// when ref.walk_pairs.geometry is available; None for origin/dest
+    /// walks (the client renders those straight-line).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Vec<[f64; 2]>>,
+
+    /// Walker flags: "mostly_unreliable", "detour", "far_snap",
+    /// "disconnected_fallback". Only set on transfer walks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<Vec<String>>,
+
+    /// % of the walk that traverses unreliable infrastructure.
+    /// Only set on transfer walks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreliable_pct: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +117,11 @@ pub struct TransitLeg {
     pub duration_s: u32,
     /// Stops passed through strictly between `from_stop` and `to_stop`.
     pub intermediate_stops: Vec<IntermediateStop>,
+
+    /// GTFS shape polyline [[lat, lon], ...] for this leg.
+    /// None until ref.pattern_shapes is loaded (separate PR).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Vec<[f64; 2]>>,
 }
 
 /// A wait at a stop between two legs.

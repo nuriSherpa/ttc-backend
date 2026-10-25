@@ -41,8 +41,10 @@ def to_walk_pair(rec):
         "flags":       rec.get("flags", []),
         "from_lat": rec["from_lat"], "from_lon": rec["from_lon"],
         "to_lat":   rec["to_lat"],   "to_lon":   rec["to_lon"],
-    }
 
+        # ── NEW — shape from walker, passed through to db.upsert_pairs() ──
+        "segments": rec.get("segments", []),
+    }
 
 def process_one(row):
     """Never raises — returns (status, payload)."""

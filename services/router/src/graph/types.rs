@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, NaiveDate, Utc};
 
@@ -94,6 +94,14 @@ pub struct PathwayEdge {
     pub stair_count: Option<i32>,
 }
 
+/// Metadata about a walk-pair, sourced from ref.walk_pairs.
+#[derive(Debug, Clone)]
+pub struct WalkMeta {
+    pub distance_m: f32,
+    pub unreliable_pct: f32,
+    pub flags: Vec<String>,
+}
+
 pub struct Graph {
     pub stops: Vec<Stop>,
     pub stop_idx_by_id: HashMap<String, u32>,
@@ -128,6 +136,21 @@ pub struct Graph {
 
     pub geo_index: super::geo::GeoIndex,
     pub transfer_table: super::transfer_table::TransferTable,
+
+    /// Walk polyline per (from_stop_id, to_stop_id), from ref.walk_pairs.geometry.
+    pub walk_shapes: HashMap<(String, String), Arc<Vec<[f64; 2]>>>,
+
+    /// Walk metadata per (from_stop_id, to_stop_id), from ref.walk_pairs.
+    pub walk_meta: HashMap<(String, String), WalkMeta>,
+
+    /// Transit shape polyline per pattern_id, from cur.pattern_shapes view.
+    /// Each point is [lat, lon, dist_m] — dist_m is meters (TTC-scaled).
+    pub pattern_shapes: HashMap<String, Arc<Vec<[f64; 3]>>>,
+
+    /// For each pattern stop (parallel to pattern_stops_flat), the
+    /// (start, end) shape-polyline indices for that stop's segment.
+    /// Pre-computed at load so slicing per query is O(1).
+    pub pattern_shape_positions: Vec<(u32, u32)>,
 }
 
 impl Graph {

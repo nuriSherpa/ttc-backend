@@ -23,6 +23,7 @@ COPY --from=deps /install /usr/local
 WORKDIR /app
 COPY vendor/ /app/vendor/
 COPY walk_build.py db.py poll.sh /app/
+COPY scripts/ /app/scripts/  
 
 RUN chmod +x /app/poll.sh && chown -R walker:walker /app \
  && mkdir -p /state/cache /state/gtfs /state/osm \

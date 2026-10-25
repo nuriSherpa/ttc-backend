@@ -3,6 +3,7 @@
 Reads stop coordinates from core.stops (all stops, incl. location_type=1
 stations) — NOT ref.stop_points, which excludes stations by design.
 """
+import json
 import os
 from typing import Iterable
 
@@ -30,15 +31,6 @@ def load_done_set(conn, feed_version: str, router_version: str) -> set[tuple[str
 
 
 def insert_transfer_pairs(conn, feed_version: str, df) -> tuple[int, int]:
-    """Convert plot_simplified.py's transfer_points.csv into ref.transfer_pairs.
-
-    Returns (n_csv_pairs, n_inserted). n_inserted is the DB rowcount after
-    ON CONFLICT DO NOTHING, so re-runs don't inflate the count.
-
-    Coordinates come from core.stops (all stops, including location_type=1
-    stations). ref.stop_points excludes stations, which would silently drop
-    every hub-to-stop pair — that was a real bug.
-    """
     pairs = set()
     for _, row in df.iterrows():
         src = str(row["stop_id"])
@@ -81,10 +73,6 @@ def insert_transfer_pairs(conn, feed_version: str, df) -> tuple[int, int]:
 
 
 def fetch_transfer_pairs(conn, feed_version: str) -> list[dict]:
-    """All candidate pairs for this feed, joined to core.stops for coords.
-
-    Uses core.stops (includes stations) — same reason as insert_transfer_pairs.
-    """
     with conn.cursor() as cur:
         cur.execute("""
             SELECT tp.from_stop_id, tp.to_stop_id, tp.straight_m,
@@ -104,13 +92,30 @@ def fetch_transfer_pairs(conn, feed_version: str) -> list[dict]:
     ]
 
 
+# ────────────────────────────────────────────────────────────────────
+# Shape helpers — walker emits segments[].coordinates as [[lon,lat],...];
+# we flatten across segments and swap to [[lat,lon],...].
+# ────────────────────────────────────────────────────────────────────
+def _flatten_segments_to_geometry(segments):
+    if not segments:
+        return None
+    flat = []
+    for i, seg in enumerate(segments):
+        coords = seg.get("coordinates") or []
+        start = 0 if i == 0 else 1  # segments share a boundary point
+        for c in coords[start:]:
+            flat.append([float(c[1]), float(c[0])])  # [lon,lat] → [lat,lon]
+    return flat if len(flat) >= 2 else None
+
+
 _UPSERT_SQL = """
     INSERT INTO ref.walk_pairs (
         feed_version, from_stop_id, to_stop_id,
         seconds, distance_m, unreliable_pct,
         n_crossings, n_turns, flags, router_version,
-        from_lat, from_lon, to_lat, to_lon
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        from_lat, from_lon, to_lat, to_lon,
+        geometry
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
     ON CONFLICT (feed_version, from_stop_id, to_stop_id) DO UPDATE SET
         seconds        = EXCLUDED.seconds,
         distance_m     = EXCLUDED.distance_m,
@@ -123,6 +128,7 @@ _UPSERT_SQL = """
         from_lon       = EXCLUDED.from_lon,
         to_lat         = EXCLUDED.to_lat,
         to_lon         = EXCLUDED.to_lon,
+        geometry       = EXCLUDED.geometry,
         computed_at    = now()
 """
 
@@ -136,14 +142,26 @@ def upsert_pairs(conn, feed_version: str, pairs: Iterable[dict], router_version:
         dist = max(1.0, float(p["distance_m"]))
         pct = min(100.0, max(0.0, float(p["unreliable_pct"])))
         flags = list(p.get("flags") or [])
+
+        # Geometry: prefer pre-flattened (caller passed "geometry"),
+        # else flatten walker's "segments".
+        geom = p.get("geometry")
+        if geom is None:
+            geom = _flatten_segments_to_geometry(p.get("segments"))
+
+        geom_json     = json.dumps(geom)       if geom else None
+        geom_json_rev = json.dumps(geom[::-1]) if geom else None
+
         rows.append((feed_version, p["from_stop"], p["to_stop"],
                      sec, dist, pct, p["n_crossings"], p["n_turns"], flags,
                      router_version,
-                     p["from_lat"], p["from_lon"], p["to_lat"], p["to_lon"]))
+                     p["from_lat"], p["from_lon"], p["to_lat"], p["to_lon"],
+                     geom_json))
         rows.append((feed_version, p["to_stop"], p["from_stop"],
                      sec, dist, pct, p["n_crossings"], p["n_turns"], flags,
                      router_version,
-                     p["to_lat"], p["to_lon"], p["from_lat"], p["from_lon"]))
+                     p["to_lat"], p["to_lon"], p["from_lat"], p["from_lon"],
+                     geom_json_rev))
         n += 1
     with conn.cursor() as cur:
         cur.executemany(_UPSERT_SQL, rows)

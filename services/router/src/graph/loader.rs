@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -240,8 +241,6 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     // ──────────────────────────────────────────────────────────────
     // 8. Departures — STREAMED (not fetch_all — 9.3M rows would OOM)
     // ──────────────────────────────────────────────────────────────
-    // Query uses (today + (horizon - 1)) for exactly `horizon_days` days.
-    // Streaming keeps peak memory at ~600MB instead of ~4GB.
     let mut departures_flat: Vec<Departure> = Vec::with_capacity(3_000_000);
     let mut departures_range: HashMap<(u32, i32), (u32, u32)> =
         HashMap::with_capacity(500_000);
@@ -281,8 +280,6 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
             .unwrap_or(u32::MAX);
 
         let departs_at: DateTime<Utc> = row.get("departs_at");
-
-        // Use service_date — Toronto-local, matches the query convention
         let service_date: chrono::NaiveDate = row.get("service_date");
         let key = (stop_idx, days_from_epoch(service_date));
 
@@ -316,7 +313,6 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
         departures_range.insert(prev, (current_start, end - current_start));
     }
 
-    // Shrink to fit — Vec was pre-allocated for 3M, actual may be more or less
     departures_flat.shrink_to_fit();
     departures_range.shrink_to_fit();
 
@@ -394,14 +390,212 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
         });
         pathway_edges_by_from.entry(from_idx).or_default().push(edge_idx);
     }
-       info!(count = pathway_edges.len(), "loaded pathway edges");
+    info!(count = pathway_edges.len(), "loaded pathway edges");
+
+    // ──────────────────────────────────────────────────────────────
+    // 11. Precomputed footpaths (gated on ops.walk_build.status)
+    // ──────────────────────────────────────────────────────────────
+    let walk_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM ops.walk_build WHERE feed_version = $1",
+    )
+    .bind(&feed_version)
+    .fetch_optional(pg)
+    .await
+    .context("fetching ops.walk_build status")?;
+
+    let footpaths: Vec<super::transfer_table::PrecomputedFootpath> =
+        if walk_status.as_deref() == Some("ok") {
+            let rows = sqlx::query(
+                "SELECT from_stop_id, to_stop_id, seconds, distance_m, unreliable_pct \
+                 FROM ref.walk_pairs WHERE feed_version = $1",
+            )
+            .bind(&feed_version)
+            .fetch_all(pg)
+            .await
+            .context("loading ref.walk_pairs")?;
+
+            rows.iter()
+                .map(|row| super::transfer_table::PrecomputedFootpath {
+                    from_stop_id: row.get("from_stop_id"),
+                    to_stop_id: row.get("to_stop_id"),
+                    seconds: row.get::<f64, _>("seconds").ceil() as u32,
+                    distance_m: row.get::<f64, _>("distance_m") as f32,
+                    unreliable_pct: row.get::<f64, _>("unreliable_pct") as f32,
+                })
+                .collect()
+        } else {
+            tracing::warn!(
+                feed_version = %feed_version,
+                status = ?walk_status,
+                "walk_build not ok — RAPTOR will have station-only transfers"
+            );
+            Vec::new()
+        };
+
+    info!(
+        count = footpaths.len(),
+        walk_status = ?walk_status,
+        "loaded precomputed footpaths"
+    );
+
+    // ──────────────────────────────────────────────────────────────
+    // 12. Walk shapes + metadata (for response assembly)
+    // ──────────────────────────────────────────────────────────────
+    let walk_rows = sqlx::query(
+        "SELECT from_stop_id, to_stop_id, distance_m, unreliable_pct, flags, geometry \
+         FROM ref.walk_pairs WHERE feed_version = $1",
+    )
+    .bind(&feed_version)
+    .fetch_all(pg)
+    .await
+    .context("loading ref.walk_pairs for shapes")?;
+
+    let mut walk_shapes: HashMap<(String, String), Arc<Vec<[f64; 2]>>> =
+        HashMap::with_capacity(walk_rows.len());
+    let mut walk_meta: HashMap<(String, String), WalkMeta> =
+        HashMap::with_capacity(walk_rows.len());
+
+    for row in &walk_rows {
+        let from: String = row.get("from_stop_id");
+        let to: String = row.get("to_stop_id");
+        let key = (from, to);
+
+        walk_meta.insert(
+            key.clone(),
+            WalkMeta {
+                distance_m: row.get::<f64, _>("distance_m") as f32,
+                unreliable_pct: row.get::<f64, _>("unreliable_pct") as f32,
+                flags: row.get::<Vec<String>, _>("flags"),
+            },
+        );
+
+        let geom: Option<serde_json::Value> = row.get("geometry");
+        if let Some(geom) = geom {
+            if let Ok(pts) = serde_json::from_value::<Vec<[f64; 2]>>(geom) {
+                if pts.len() >= 2 {
+                    walk_shapes.insert(key, Arc::new(pts));
+                }
+            }
+        }
+    }
+
+    info!(
+        meta = walk_meta.len(),
+        shapes = walk_shapes.len(),
+        "loaded walk shapes"
+    );
+
+    // ──────────────────────────────────────────────────────────────
+    // 13. Pattern shapes (transit polylines per pattern_id)
+    //
+    // Reads from cur.pattern_shapes view — it aggregates core.shapes
+    // joined via core.trips.shape_id, grouped by pattern_id.
+    // Shape points are [lat, lon, dist_m] where dist_m is cumulative
+    // in meters (cur.shapes applies ops.units.shape_scale).
+    // ──────────────────────────────────────────────────────────────
+    let pattern_shapes: HashMap<String, Arc<Vec<[f64; 3]>>> = sqlx::query(
+        "SELECT pattern_id, pts FROM cur.pattern_shapes WHERE feed_version = $1",
+    )
+    .bind(&feed_version)
+    .fetch_all(pg)
+    .await
+    .context("loading cur.pattern_shapes")?
+    .into_iter()
+    .filter_map(|row| {
+        let pid: String = row.get("pattern_id");
+        let pts_json: serde_json::Value = row.get("pts");
+        let pts: Vec<[f64; 3]> = serde_json::from_value(pts_json).ok()?;
+        if pts.len() < 2 {
+            return None;
+        }
+        Some((pid, Arc::new(pts)))
+    })
+    .collect();
+
+    info!(count = pattern_shapes.len(), "loaded pattern shapes");
+
+    // ──────────────────────────────────────────────────────────────
+    // 14. Pre-compute (start, end) shape indices per pattern stop
+    //
+    // For each pattern stop, find the shape vertex nearest to it:
+    //   - Fast path: binary search on shape_dist_traveled if pattern_stops.dist_m set
+    //   - Fallback: nearest-point match on (lat, lon)
+    // Then store (this_stop_idx, next_stop_idx) for O(1) slicing per query.
+    // ──────────────────────────────────────────────────────────────
+    let mut pattern_shape_positions: Vec<(u32, u32)> =
+        vec![(0, 0); pattern_stops_flat.len()];
+
+    let mut used_dist = 0usize;
+    let mut used_nearest = 0usize;
+
+    for (pat_idx, pattern) in patterns.iter().enumerate() {
+        let Some(shape) = pattern_shapes.get(&pattern.pattern_id) else {
+            continue;
+        };
+        let (base, len) = pattern_stops_range[pat_idx];
+        if len == 0 {
+            continue;
+        }
+
+        let mut stop_shape_idxs: Vec<usize> = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let ps = &pattern_stops_flat[(base + i) as usize];
+            let stop = &stops[ps.stop_idx as usize];
+
+            if let Some(d) = ps.dist_m {
+                let mut lo = 0usize;
+                let mut hi = shape.len();
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if shape[mid][2] < d {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                stop_shape_idxs.push(lo.min(shape.len() - 1));
+                used_dist += 1;
+            } else {
+                let mut best_i = 0usize;
+                let mut best_d = f64::MAX;
+                for (si, pt) in shape.iter().enumerate() {
+                    let dx = pt[0] - stop.lat;
+                    let dy = pt[1] - stop.lon;
+                    let d = dx * dx + dy * dy;
+                    if d < best_d {
+                        best_d = d;
+                        best_i = si;
+                    }
+                }
+                stop_shape_idxs.push(best_i);
+                used_nearest += 1;
+            }
+        }
+
+        for i in 0..len as usize {
+            let start = stop_shape_idxs[i] as u32;
+            let end = if i + 1 < stop_shape_idxs.len() {
+                stop_shape_idxs[i + 1] as u32
+            } else {
+                (shape.len() - 1) as u32
+            };
+            pattern_shape_positions[(base as usize) + i] = (start, end);
+        }
+    }
+
+    info!(
+        positions = pattern_shape_positions.len(),
+        used_dist,
+        used_nearest,
+        "pattern shape positions computed"
+    );
 
     let duration = started.elapsed();
 
-        let geo_index = super::geo::GeoIndex::build(&stops);
+    let geo_index = super::geo::GeoIndex::build(&stops);
     let cell_count = geo_index.cell_count();
 
-    // NEW — build transfer table
+    // Build transfer table (station Dijkstra + precomputed footpaths)
     let transfer_table = super::transfer_table::build(
         &stops,
         &stop_idx_by_id,
@@ -409,6 +603,7 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
         &station_idx_by_id,
         &pathway_edges,
         &geo_index,
+        &footpaths,
     );
     let transfer_edges = transfer_table.total_edges();
     info!(edges = transfer_edges, "transfer table built");
@@ -438,6 +633,10 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
         horizon_days: opts.horizon_days,
         geo_index,
         transfer_table,
+        walk_shapes,
+        walk_meta,
+        pattern_shapes,
+        pattern_shape_positions,
     };
 
     info!(cells = cell_count, "geo index built");

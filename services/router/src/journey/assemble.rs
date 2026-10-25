@@ -1,29 +1,17 @@
 //! Layer 6 — assemble raw `Journey` (u32 offsets + stop_idx) into
 //! `JourneyResponse` (ISO timestamps + resolved stops + explicit Wait legs).
-//!
-//! Wait legs are inserted wherever `next_leg.depart_s > prev_leg.arrive_s`.
-//! In the current RAPTOR output this only happens for:
-//!   * OriginWalk → Transit
-//!   * TransferWalk → Transit
-//! Transit → TransferWalk and Transit → DestWalk are back-to-back by
-//! construction (transfer walk starts at transit arrival; dest walk starts
-//! at final arrival minus its duration). The generic gap check covers all
-//! cases defensively.
 
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::America::Toronto;
 
 use crate::context::loader::LatLon;
 use crate::gates::types::Candidate;
+use crate::graph::types::WalkMeta;
 use crate::graph::Graph;
 use crate::raptor::raptor::{Journey, JourneyLeg, LegKind};
 
 use super::types::*;
 
-/// Assemble one raw journey into production JSON.
-///
-/// The origin/dest candidates are used to recover the walk `breakdown`
-/// (the RAPTOR `Journey` doesn't preserve it).
 pub fn assemble(
     graph: &Graph,
     journey: &Journey,
@@ -44,7 +32,6 @@ pub fn assemble(
     for i in 0..journey.legs.len() {
         let leg = &journey.legs[i];
 
-        // Emit current leg.
         let response_leg = convert_leg(
             graph,
             leg,
@@ -57,8 +44,6 @@ pub fn assemble(
         accumulate(&mut totals, &response_leg);
         out_legs.push(response_leg);
 
-        // If there is a gap before the next leg, insert a Wait at this leg's
-        // arrival stop (which equals the boarding stop for the next leg).
         if i + 1 < journey.legs.len() {
             let next = &journey.legs[i + 1];
             let gap = next.depart_s.saturating_sub(leg.arrive_s);
@@ -70,8 +55,6 @@ pub fn assemble(
         }
     }
 
-    // Real transfers = (number of Transit legs) - 1. Independent of how
-    // RAPTOR structures transfer walks. See `JourneyResponse::real_transfers`.
     let real_transfers = journey
         .legs
         .iter()
@@ -79,13 +62,21 @@ pub fn assemble(
         .count()
         .saturating_sub(1) as u8;
 
-     // Report this journey's actual first-leg departure (may be later than
-    // the requested depart_at for shifted-time alternatives).
     let actual_depart_at = journey
         .legs
         .first()
         .map(|l| depart_at + Duration::seconds(l.depart_s as i64))
         .unwrap_or(depart_at);
+
+    let geometry: Vec<[f64; 2]> = out_legs
+        .iter()
+        .filter_map(|leg| match leg {
+            ResponseLeg::Walk(w) => w.shape.as_ref(),
+            ResponseLeg::Transit(t) => t.shape.as_ref(),
+            _ => None,
+        })
+        .flat_map(|pts| pts.iter().copied())
+        .collect();
 
     JourneyResponse {
         legs: out_legs,
@@ -99,10 +90,9 @@ pub fn assemble(
         num_transfers: journey.num_transfers,
         real_transfers,
         waypoint_arrivals: vec![],
+        geometry,
     }
 }
-
-// ───────────────────────────── helpers ─────────────────────────────
 
 #[derive(Default)]
 struct Totals {
@@ -164,6 +154,9 @@ fn convert_leg(
                 distance_m_straight: straight_m,
                 detour_factor: detour,
                 breakdown,
+                shape: None,
+                flags: None,
+                unreliable_pct: None,
             })
         }
 
@@ -193,6 +186,9 @@ fn convert_leg(
                 distance_m_straight: straight_m,
                 detour_factor: detour,
                 breakdown,
+                shape: None,
+                flags: None,
+                unreliable_pct: None,
             })
         }
 
@@ -200,9 +196,18 @@ fn convert_leg(
             let from_stop = &graph.stops[leg.from_stop as usize];
             let to_stop = &graph.stops[leg.to_stop as usize];
             let straight_m = haversine_m(from_stop.lat, from_stop.lon, to_stop.lat, to_stop.lon);
-            let walk_m = lookup_transfer_m(graph, leg.from_stop, leg.to_stop)
+
+            let meta = lookup_walk_meta(graph, leg.from_stop, leg.to_stop);
+
+            let walk_m = meta
+                .map(|m| m.distance_m as f64)
+                .or_else(|| lookup_transfer_m(graph, leg.from_stop, leg.to_stop))
                 .unwrap_or(straight_m * 1.30);
             let detour = if straight_m > 0.0 { walk_m / straight_m } else { 1.0 };
+
+            let shape = lookup_walk_shape(graph, leg.from_stop, leg.to_stop);
+            let flags = meta.map(|m| m.flags.clone()).filter(|v| !v.is_empty());
+            let unreliable_pct = meta.map(|m| m.unreliable_pct).filter(|&p| p > 0.0);
 
             ResponseLeg::Walk(WalkLeg {
                 walk_kind: WalkKind::Transfer,
@@ -225,6 +230,9 @@ fn convert_leg(
                 distance_m_straight: straight_m,
                 detour_factor: detour,
                 breakdown: None,
+                shape,
+                flags,
+                unreliable_pct,
             })
         }
 
@@ -262,13 +270,12 @@ fn convert_leg(
                 arrive_at: depart_at + Duration::seconds(leg.arrive_s as i64),
                 duration_s: leg.arrive_s.saturating_sub(leg.depart_s),
                 intermediate_stops: intermediate,
+                shape: slice_transit_shape(graph, trip_idx, leg.from_stop, leg.to_stop),
             })
         }
     }
 }
 
-/// Extract (walk_m, straight_m, detour, breakdown) from a candidate,
-/// falling back to sensible zeros / defaults when no candidate is available.
 fn walk_facts(
     candidate: Option<&Candidate>,
     fallback_straight: f64,
@@ -383,6 +390,69 @@ fn lookup_transfer_m(graph: &Graph, from_stop: u32, to_stop: u32) -> Option<f64>
         .iter()
         .find(|e| e.to == to_stop)
         .map(|e| e.base_m as f64)
+}
+
+fn lookup_walk_shape(graph: &Graph, from_stop: u32, to_stop: u32) -> Option<Vec<[f64; 2]>> {
+    let from_id = &graph.stops[from_stop as usize].stop_id;
+    let to_id = &graph.stops[to_stop as usize].stop_id;
+    graph
+        .walk_shapes
+        .get(&(from_id.clone(), to_id.clone()))
+        .map(|arc| (**arc).clone())
+}
+
+fn lookup_walk_meta<'a>(
+    graph: &'a Graph,
+    from_stop: u32,
+    to_stop: u32,
+) -> Option<&'a WalkMeta> {
+    let from_id = &graph.stops[from_stop as usize].stop_id;
+    let to_id = &graph.stops[to_stop as usize].stop_id;
+    graph.walk_meta.get(&(from_id.clone(), to_id.clone()))
+}
+
+/// Slice a pattern's shape polyline between two stops on a transit leg.
+///
+/// `pattern_shape_positions[i].0` = shape vertex index at pattern stop i.
+/// We use `.0` for both endpoints — that lands exactly at `to_stop`'s vertex.
+fn slice_transit_shape(
+    graph: &Graph,
+    trip_idx: u32,
+    from_stop_idx: u32,
+    to_stop_idx: u32,
+) -> Option<Vec<[f64; 2]>> {
+    let trip = &graph.trips[trip_idx as usize];
+    let pattern = &graph.patterns[trip.pattern_idx as usize];
+    let shape = graph.pattern_shapes.get(&pattern.pattern_id)?;
+    let (base, len) = graph.pattern_stops_range[trip.pattern_idx as usize];
+
+    let mut from_ord: Option<u32> = None;
+    let mut to_ord: Option<u32> = None;
+    for i in 0..len {
+        let ps = &graph.pattern_stops_flat[(base + i) as usize];
+        if ps.stop_idx == from_stop_idx {
+            from_ord = Some(i);
+        }
+        if ps.stop_idx == to_stop_idx {
+            to_ord = Some(i);
+            break;
+        }
+    }
+    let (from_ord, to_ord) = (from_ord?, to_ord?);
+    if from_ord >= to_ord {
+        return None;
+    }
+
+    let (start, _) = graph.pattern_shape_positions[(base + from_ord) as usize];
+    let (end, _)   = graph.pattern_shape_positions[(base + to_ord)   as usize];
+
+    let lo = start as usize;
+    let hi = (end as usize).min(shape.len());
+    if hi <= lo + 1 {
+        return None;
+    }
+
+    Some(shape[lo..hi].iter().map(|p| [p[0], p[1]]).collect())
 }
 
 fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {

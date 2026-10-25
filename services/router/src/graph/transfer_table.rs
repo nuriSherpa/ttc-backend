@@ -5,26 +5,36 @@ use crate::graph::geo::GeoIndex;
 use crate::graph::types::{PathwayEdge, StationNode, Stop};
 use crate::context::loader::UserPrefs;
 
-/// Build-time maximum proximity radius. Anything beyond this is not
-/// considered a transfer, even if the user has unlimited walking.
-const PROXIMITY_BUILD_MAX_M: f64 = 500.0;
-
-/// Fixed overhead for street-level transfers (finding the stop, crossing).
-/// Not data-driven — it's the "friction" of an unfamiliar bus stop.
-const PROXIMITY_BUFFER_S: u32 = 60;
+/// The pace `ref.walk_pairs.seconds` was computed at by the walker.
+/// Verified in the walk precompute pipeline: `avg_mps ≈ 1.35`.
+const WALKER_SPEED_MPS: f64 = 1.35;
 
 #[derive(Debug, Clone)]
 pub struct TransferEntry {
     pub to: u32,
-    /// Pre-computed at generic 1.40 m/s, no weather.
-    /// For station transfers: pathway-graph Dijkstra traversal time.
-    /// For proximity transfers: base_m / 1.40 + buffer.
+    /// Pre-computed at generic 1.40 m/s (station transfers) or
+    /// WALKER_SPEED_MPS (precomputed footpaths). No weather applied here.
     pub base_seconds: u32,
     /// Actual walking meters. Zero for station transfers (pathway graph
     /// captures real stairs/elevators, not straight-line distance).
+    /// Real OSM path distance for precomputed footpaths.
     pub base_m: f32,
-    /// True = pathway-graph-derived (in-station). False = street proximity.
+    /// True = pathway-graph-derived (in-station). False = precomputed footpath.
     pub is_station: bool,
+    /// Reliability penalty 0–100. Set for precomputed footpaths;
+    /// 0.0 for station transfers (pathways.txt already encodes real cost).
+    pub unreliable_pct: f32,
+}
+
+/// One row from ref.walk_pairs. `distance_m` is real OSM path length,
+/// not straight-line. Populated by walk_router.py.
+#[derive(Debug, Clone)]
+pub struct PrecomputedFootpath {
+    pub from_stop_id: String,
+    pub to_stop_id: String,
+    pub seconds: u32,
+    pub distance_m: f32,
+    pub unreliable_pct: f32,
 }
 
 #[derive(Debug, Default)]
@@ -45,7 +55,8 @@ pub fn build(
     station_nodes: &[StationNode],
     station_idx_by_id: &HashMap<String, u32>,
     pathway_edges: &[PathwayEdge],
-    geo_index: &GeoIndex,
+    _geo_index: &GeoIndex,
+    footpaths: &[PrecomputedFootpath],
 ) -> TransferTable {
     let n_stops = stops.len();
     let mut from: Vec<Vec<TransferEntry>> = vec![Vec::new(); n_stops];
@@ -141,6 +152,7 @@ pub fn build(
                         base_seconds: seconds,
                         base_m: 0.0,
                         is_station: true,
+                        unreliable_pct: 0.0,
                     });
                     station_pairs.insert((from_stop_idx, to_stop_idx));
                 }
@@ -149,36 +161,64 @@ pub fn build(
     }
 
     // ──────────────────────────────────────────────────────────────
-    // Step 5 — proximity fallback for anything station-Dijkstra missed
+    // Step 5 — precomputed footpaths (replaces straight-line proximity)
+    //
+    // ref.walk_pairs is the walker's output: real OSM path distance and
+    // time at 1.35 m/s. Replaces the old geo_index-based estimate
+    // (dist_m / 1.4 + 60s buffer) that ignored crossings, detours,
+    // and street furniture.
+    //
+    // Skips pairs already covered by station-Dijkstra — pathways.txt
+    // is authoritative for in-station routing.
     // ──────────────────────────────────────────────────────────────
-    for (from_stop_idx, stop) in stops.iter().enumerate() {
-        let from_idx = from_stop_idx as u32;
-        let nearby = geo_index.nearest(stop.lat, stop.lon, PROXIMITY_BUILD_MAX_M, 15);
+    let mut dropped_unknown_from = 0usize;
+    let mut dropped_unknown_to = 0usize;
+    let mut dropped_station_covered = 0usize;
 
-        for (to_idx, dist_m) in nearby {
-            if to_idx == from_idx {
-                continue;
-            }
-            if station_pairs.contains(&(from_idx, to_idx)) {
-                continue; // station Dijkstra wins
-            }
-
-            let base_s = (dist_m / 1.40).ceil() as u32 + PROXIMITY_BUFFER_S;
-            from[from_idx as usize].push(TransferEntry {
-                to: to_idx,
-                base_seconds: base_s,
-                base_m: dist_m as f32,
-                is_station: false,
-            });
+    for fp in footpaths {
+        let Some(&from_idx) = stop_idx_by_id.get(&fp.from_stop_id) else {
+            dropped_unknown_from += 1;
+            continue;
+        };
+        let Some(&to_idx) = stop_idx_by_id.get(&fp.to_stop_id) else {
+            dropped_unknown_to += 1;
+            continue;
+        };
+        if from_idx == to_idx {
+            continue;
         }
+        if station_pairs.contains(&(from_idx, to_idx)) {
+            dropped_station_covered += 1;
+            continue;
+        }
+        from[from_idx as usize].push(TransferEntry {
+            to: to_idx,
+            base_seconds: fp.seconds,
+            base_m: fp.distance_m,
+            is_station: false,
+            unreliable_pct: fp.unreliable_pct,
+        });
     }
+
+    tracing::debug!(
+        footpaths_in = footpaths.len(),
+        dropped_unknown_from,
+        dropped_unknown_to,
+        dropped_station_covered,
+        edges_after = from.iter().map(|v| v.len()).sum::<usize>(),
+        "footpath transfer edges built"
+    );
 
     TransferTable { from }
 }
 
 /// Called from relax.rs at query time. Applies the user's walk speed,
 /// personal correction ratio, max_walk_m limit, and current weather.
-pub fn effective_seconds(entry: &TransferEntry, user: &UserPrefs, weather_multiplier: f32) -> Option<u32> {
+pub fn effective_seconds(
+    entry: &TransferEntry,
+    user: &UserPrefs,
+    weather_multiplier: f32,
+) -> Option<u32> {
     let correction = user.correction_ratio.unwrap_or(1.0);
     let speed = user.walk_speed_mps.clamp(0.3, 3.0);
 
@@ -192,15 +232,22 @@ pub fn effective_seconds(entry: &TransferEntry, user: &UserPrefs, weather_multip
             * (weather_multiplier as f64);
         Some(seconds.round() as u32)
     } else {
-        // Proximity: enforce user's max_walk_m, then walk at their actual pace
+        // Precomputed footpath. `base_seconds` was computed at WALKER_SPEED_MPS
+        // (1.35 m/s) on a real OSM path. We:
+        //   1. enforce max_walk_m against real distance
+        //   2. rescale to the user's actual pace
+        //   3. apply the reliability penalty (2× at pct=50, 3× at pct=100)
+        //   4. apply weather
         if entry.base_m > user.max_walk_m as f32 {
             return None;
         }
         let effective_speed = speed / correction;
-        let seconds = (entry.base_m as f64 / effective_speed
-            * (weather_multiplier as f64))
-            .round() as u32
-            + PROXIMITY_BUFFER_S;
-        Some(seconds)
+        let speed_ratio = WALKER_SPEED_MPS / effective_speed;
+        let reliability_mult = 1.0 + 2.0 * (entry.unreliable_pct as f64 / 100.0);
+        let seconds = entry.base_seconds as f64
+            * speed_ratio
+            * reliability_mult
+            * (weather_multiplier as f64);
+        Some(seconds.round() as u32)
     }
 }
