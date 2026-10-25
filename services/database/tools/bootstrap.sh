@@ -190,8 +190,8 @@ target data    "$SCHEMA_ROOT/data"    data.trip_observation
 target stats   "$SCHEMA_ROOT/stats"   stats.route_reliability
 
 target ops "$SCHEMA_ROOT/ops" ops.run_nightly
+target routing "$SCHEMA_ROOT/routing" ref.walk_pairs
 
-target ops "$SCHEMA_ROOT/ops" ops.run_nightly
 
 echo
 echo 'bootstrap: done'

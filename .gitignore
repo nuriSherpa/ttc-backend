@@ -49,3 +49,13 @@ npm-debug.log*
 *.local
 .cache/
 coverage/
+data/gtfs/
+data/osm/
+*.osm.pbf
+*.cache.pkl
+__pycache__/
+*.pyc
+tmp/
+**/tmp/
+tmp/
+**/tmp/

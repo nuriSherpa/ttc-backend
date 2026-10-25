@@ -5,6 +5,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -42,15 +43,24 @@ pub struct PlanMeta {
     pub warnings: Vec<String>,
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// /health
+// ────────────────────────────────────────────────────────────────────────────
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let pg_ok = sqlx::query("SELECT 1").fetch_one(&state.pg).await.is_ok();
 
-    let mut r = state.redis.clone();
-    let pong: String = redis::cmd("PING")
-        .query_async(&mut r)
-        .await
-        .unwrap_or_default();
-    let redis_ok = pong == "PONG";
+    // Use AsyncCommands::get (proven working in load_user_prefs) instead of
+    // query_async(PING), which has runtime issues on ConnectionManager clones.
+    let redis_ok = {
+        let mut r = state.redis.clone();
+        match r.get::<_, Option<String>>("__health_probe__").await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(err = %e, "redis health check failed");
+                false
+            }
+        }
+    };
 
     let graph_loaded = state.graph_loaded.load(Ordering::Relaxed);
     let ok = pg_ok && redis_ok && graph_loaded;
@@ -95,8 +105,38 @@ pub async fn graph_status(
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Internal pipeline helper — standalone async fn so it can be called in
-// the tier ladder without closure lifetime headaches.
+// Layer 9 — route-signature helpers
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Route IDs in transit-leg order. Used for banned-route search input.
+fn primary_route_ids(journey: &crate::journey::types::JourneyResponse) -> Vec<String> {
+    use crate::journey::types::ResponseLeg;
+    journey
+        .legs
+        .iter()
+        .filter_map(|leg| match leg {
+            ResponseLeg::Transit(t) => Some(t.route.route_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Same as primary_route_ids, kept separate to make intent clear at call sites
+/// that use it for deduplication (drop fake alternatives that only differ by trip).
+fn route_chain(journey: &crate::journey::types::JourneyResponse) -> Vec<String> {
+    use crate::journey::types::ResponseLeg;
+    journey
+        .legs
+        .iter()
+        .filter_map(|leg| match leg {
+            ResponseLeg::Transit(t) => Some(t.route.route_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Internal pipeline helper — standalone async fn
 // ────────────────────────────────────────────────────────────────────────────
 #[allow(clippy::too_many_arguments)]
 async fn run_plan_pipeline(
@@ -114,6 +154,7 @@ async fn run_plan_pipeline(
     live: &crate::graph::live::LiveDelays,
     weather_multiplier: f32,
     apply_walk_only: bool,
+    banned_routes: &[u32],
     warnings: &mut Vec<String>,
 ) -> Vec<crate::score::ScoredJourney> {
     use crate::raptor::raptor::ShiftPolicy;
@@ -184,6 +225,7 @@ async fn run_plan_pipeline(
         &offsets,
         live,
         policy,
+        banned_routes,
     );
 
     if let Some(deadline) = arrive_deadline {
@@ -264,7 +306,7 @@ async fn run_plan_pipeline(
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// /plan — 4-tier fallback: user prefs → 2× → 4× → nearest running service
+// /plan — 4-tier fallback + banned-route alternatives + dominance filter
 // ────────────────────────────────────────────────────────────────────────────
 pub async fn plan(
     State(state): State<AppState>,
@@ -343,6 +385,7 @@ pub async fn plan(
         &live,
         weather_multiplier,
         true,
+        &[],
         &mut warnings,
     )
     .await;
@@ -351,6 +394,96 @@ pub async fn plan(
         .into_iter()
         .filter(|s| s.journey.total_walk_m <= hard_cap)
         .collect();
+
+    // ── Layer 9: dominance filter on tier-1 pool ──
+    final_journeys = crate::score::dominance_filter(final_journeys);
+
+    // ── Layer 9: banned-route search for genuinely different alternatives ──
+    // Ban only ONE route at a time (the first transit route, then the second
+    // if it's a different route). This lets alternatives share the subway
+    // but use a different feeder bus. Banning all routes leaves no path.
+    //
+    // Banned-route alternatives intentionally bypass the dominance filter:
+    // they're shown even if slower because "different bus" is a real user
+    // choice (more reliable, closer stop, wheelchair accessible).
+    if !final_journeys.is_empty() {
+        let primary_ids = primary_route_ids(&final_journeys[0].journey);
+        let rec_chain = route_chain(&final_journeys[0].journey);
+
+        let mut alt_pool: Vec<crate::score::ScoredJourney> = Vec::new();
+
+        // Ban each of the first two transit routes in separate runs
+        for route_id in primary_ids.iter().take(2) {
+            if let Some(route_idx) = graph.route_idx_by_id.get(route_id).copied() {
+                let mut alt_warnings: Vec<String> = Vec::new();
+                let alt_scored = run_plan_pipeline(
+                    &graph,
+                    &state.weather,
+                    &reliability,
+                    &ctx.origin,
+                    &ctx.destination,
+                    anchor,
+                    time_mode,
+                    preset,
+                    prefs,
+                    ctx.service_day,
+                    ctx.hour_bucket,
+                    &live,
+                    weather_multiplier,
+                    false,
+                    &[route_idx],
+                    &mut alt_warnings,
+                )
+                .await;
+
+                for alt in alt_scored {
+                    if alt.journey.total_walk_m <= hard_cap {
+                        alt_pool.push(alt);
+                    }
+                }
+            }
+        }
+
+        // Drop alternatives with the same route chain as recommended.
+        // Same chain means "same physical route, different trip" — fake alternative.
+        alt_pool.retain(|alt| route_chain(&alt.journey) != rec_chain);
+
+        // Dedupe by route chain (keep highest-scoring per unique chain)
+        alt_pool.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut seen_chains: Vec<Vec<String>> = Vec::new();
+        alt_pool.retain(|alt| {
+            let chain = route_chain(&alt.journey);
+            if seen_chains.contains(&chain) {
+                false
+            } else {
+                seen_chains.push(chain);
+                true
+            }
+        });
+
+        tracing::debug!(
+            primary_routes = primary_ids.len(),
+            alt_candidates = alt_pool.len(),
+            "banned-route search complete"
+        );
+
+        // Append top 2 banned-route alternatives
+        final_journeys.extend(alt_pool.into_iter().take(2));
+
+        // Re-sort the combined pool by score desc so the highest-scoring
+        // journey becomes `recommended`. Without this, a banned-route
+        // alternative that scores better than tier-1 is incorrectly
+        // shown as an alternative instead of the recommended.
+        final_journeys.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
 
     // ── Tier 2: 2× expansion ──
     if final_journeys.is_empty() {
@@ -375,6 +508,7 @@ pub async fn plan(
                 &live,
                 weather_multiplier,
                 true,
+                &[],
                 &mut w2,
             )
             .await;
@@ -390,25 +524,33 @@ pub async fn plan(
             });
 
             if !f2.is_empty() {
+                let rec_walk = f2[0].journey.total_walk_m;
                 let min_walk = f2
                     .iter()
                     .map(|s| s.journey.total_walk_m)
                     .fold(f64::INFINITY, f64::min);
+                let alt_note = if (min_walk - rec_walk).abs() > 50.0 {
+                    format!(" (a slower option needs {:.0}m)", min_walk)
+                } else {
+                    String::new()
+                };
                 warnings.clear();
                 warnings.push(format!(
-                    "No journey within max_walk_m={}m. Found a route at {}m walk expansion needing {:.0}m total walk. \
-                     Accept it, or raise max_walk_m to at least {:.0}m.",
+                    "No journey within max_walk_m={}m. Expanded to {}m. \
+                     Recommended route needs {:.0}m total walk{}. \
+                     Raise max_walk_m to at least {:.0}m to fit.",
                     prefs.max_walk_m,
                     tier2_walk,
-                    min_walk,
-                    min_walk.ceil()
+                    rec_walk,
+                    alt_note,
+                    rec_walk.ceil()
                 ));
-                final_journeys = f2;
+                final_journeys = crate::score::dominance_filter(f2);
             }
         }
     }
 
-    // ── Tier 3: 4× expansion (deep reach) ──
+    // ── Tier 3: 4× expansion ──
     if final_journeys.is_empty() {
         let tier3_walk = (prefs.max_walk_m * 4).min(5000) as i32;
         if tier3_walk > prefs.max_walk_m * 2 {
@@ -431,6 +573,7 @@ pub async fn plan(
                 &live,
                 weather_multiplier,
                 true,
+                &[],
                 &mut w3,
             )
             .await;
@@ -446,20 +589,17 @@ pub async fn plan(
             });
 
             if !f3.is_empty() {
-                let min_walk = f3
-                    .iter()
-                    .map(|s| s.journey.total_walk_m)
-                    .fold(f64::INFINITY, f64::min);
+                let rec_walk = f3[0].journey.total_walk_m;
                 warnings.clear();
                 warnings.push(format!(
                     "No journey within max_walk_m={}m. Deep-search to {}m found a route needing {:.0}m total walk. \
-                     Accept it, or raise max_walk_m to at least {:.0}m.",
+                     Raise max_walk_m to at least {:.0}m.",
                     prefs.max_walk_m,
                     tier3_walk,
-                    min_walk,
-                    min_walk.ceil()
+                    rec_walk,
+                    rec_walk.ceil()
                 ));
-                final_journeys = f3;
+                final_journeys = crate::score::dominance_filter(f3);
             }
         }
     }
@@ -476,32 +616,26 @@ pub async fn plan(
         .await;
 
         match advisory {
-            Some(adv) => {
-                warnings.push(format!(
-                    "No transit route available at this hour. \
-                     Nearest stop with running service: {} (route {}, {:.0}m away, next departure in {} min). \
-                     Walk there, or try again at a different time.",
-                    adv.stop_name, adv.route_short_name, adv.dist_m, adv.next_dep_min
-                ));
-            }
-            None => {
-                warnings.push(
-                    "No transit route available. \
-                     No running service within 5km of the destination at this hour. \
-                     This location may require walking or a different mode of transport."
-                        .to_string(),
-                );
-            }
+            Some(adv) => warnings.push(format!(
+                "No transit route available at this hour. \
+                 Nearest stop with running service: {} (route {}, {:.0}m away, next departure in {} min). \
+                 Walk there, or try again at a different time.",
+                adv.stop_name, adv.route_short_name, adv.dist_m, adv.next_dep_min
+            )),
+            None => warnings.push(
+                "No transit route available. No running service within 5km of the destination at this hour. \
+                 This location may require walking or a different mode of transport.".to_string(),
+            ),
         }
     }
 
-    // ── Slice top 3 ──
+    // ── Slice top 3 (full detail for rec, trimmed for alternatives) ──
     let (recommended, alternatives) = if final_journeys.is_empty() {
         (None, vec![])
     } else {
         let mut iter = final_journeys.into_iter();
         let first = iter.next().map(scored_to_json);
-        let rest: Vec<serde_json::Value> = iter.take(2).map(scored_to_json).collect();
+        let rest: Vec<serde_json::Value> = iter.take(2).map(scored_to_json_compact).collect();
         (first, rest)
     };
 
@@ -521,7 +655,6 @@ pub async fn plan(
 // ────────────────────────────────────────────────────────────────────────────
 // Nearest running service advisory (tier 4)
 // ────────────────────────────────────────────────────────────────────────────
-
 #[derive(Debug)]
 struct Advisory {
     stop_name: String,
@@ -530,8 +663,6 @@ struct Advisory {
     next_dep_min: i64,
 }
 
-/// Find the nearest stop within 5km that has a departure in the next 3 hours.
-/// Returns None if no running service within that window or radius.
 async fn query_nearest_running_service(
     pg: &sqlx::PgPool,
     lat: f64,
@@ -605,7 +736,6 @@ async fn query_nearest_running_service(
 // ────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ────────────────────────────────────────────────────────────────────────────
-
 fn gates_applied(preset: &crate::score::Preset) -> Vec<String> {
     let mut v = vec![
         "geo".into(),
@@ -619,7 +749,26 @@ fn gates_applied(preset: &crate::score::Preset) -> Vec<String> {
     v
 }
 
+/// Full-detail JSON for recommended journey.
 fn scored_to_json(s: crate::score::ScoredJourney) -> serde_json::Value {
+    serde_json::json!({
+        "journey": s.journey,
+        "score": (s.score * 10.0).round() / 10.0,
+        "reasons": s.reasons,
+        "departure_slip_s": s.departure_slip_s,
+    })
+}
+
+/// Compact JSON for alternatives — strips intermediate stops and walk breakdowns.
+fn scored_to_json_compact(mut s: crate::score::ScoredJourney) -> serde_json::Value {
+    use crate::journey::types::ResponseLeg;
+    for leg in &mut s.journey.legs {
+        match leg {
+            ResponseLeg::Transit(t) => t.intermediate_stops.clear(),
+            ResponseLeg::Walk(w) => w.breakdown = None,
+            _ => {}
+        }
+    }
     serde_json::json!({
         "journey": s.journey,
         "score": (s.score * 10.0).round() / 10.0,
@@ -688,6 +837,9 @@ fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * R * a.sqrt().asin()
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// Debug endpoints
+// ────────────────────────────────────────────────────────────────────────────
 #[derive(serde::Deserialize)]
 pub struct NearestQuery {
     pub lat: f64,
@@ -1102,6 +1254,7 @@ pub async fn raptor(
         &prefs,
         weather_multiplier,
         &live,
+        &[],
     );
 
     let elapsed_us = t0.elapsed().as_micros() as u64;

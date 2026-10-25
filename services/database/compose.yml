@@ -14,9 +14,10 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-ttc}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
       RT_DB_PASSWORD: ${RT_DB_PASSWORD:?set RT_DB_PASSWORD in .env}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?set WORKER_DB_PASSWORD in .env}
       TZ: America/Toronto
     ports:
-      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432' # localhost only
+      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
@@ -24,8 +25,6 @@ services:
     shm_size: 1gb
     stop_grace_period: 1m
     healthcheck:
-      # -h 127.0.0.1: during first-time init Postgres listens on a unix socket
-      # only, so a socket check would report "healthy" too early.
       test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
       interval: 5s
       timeout: 5s
@@ -42,9 +41,9 @@ services:
       - --requirepass
       - ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     environment:
-      REDISCLI_AUTH: ${REDIS_PASSWORD} # lets redis-cli (and the healthcheck) authenticate
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
     ports:
-      - '127.0.0.1:${REDIS_PORT:-6379}:6379' # localhost only
+      - '127.0.0.1:${REDIS_PORT:-6379}:6379'
     volumes:
       - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     healthcheck:
@@ -52,13 +51,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-
-  # Keeps the data current. One process, two jobs:
-  #   every UPDATE_CHECK_HOURS  look for a new TTC GTFS feed on Toronto Open Data;
-  #                             download, sanity-check, load and activate it when due
-  #   every MAINTAIN_HOURS      ops.maintain(): partitions, realtime sweep,
-  #                             departures roll-forward, feed-expiry warning
-  # Status: `make status`.  Logs: `docker compose logs -f maintainer`.
 
   maintainer:
     build: ./maintainer
@@ -80,9 +72,13 @@ services:
       UPDATE_CHECK_HOURS: ${UPDATE_CHECK_HOURS:-1}
       MAINTAIN_HOURS: ${MAINTAIN_HOURS:-6}
       ACTIVATE_DAYS_BEFORE_START: ${ACTIVATE_DAYS_BEFORE_START:-0}
+      GTFS_DIR: /data/gtfs
+      WALKER_ENABLED: ${WALKER_ENABLED:-true}
+      WALKER_TIMEOUT_MS: ${WALKER_TIMEOUT_MS:-7200000}
     volumes:
       - ./tools:/tools:ro
       - maintainer_state:/state
+      - ../../data:/data
     healthcheck:
       test: ['CMD', 'node', '/app/healthcheck.js']
       interval: 1m
@@ -90,8 +86,6 @@ services:
       retries: 3
       start_period: 1m
 
-  # One-shot GTFS loader, run on demand:
-  #   docker compose run --rm loader /data <feed_version>
   loader:
     image: postgres:16
     profiles: ['tools']
@@ -104,15 +98,11 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD}
       DATABASE_URL: dbname=${POSTGRES_DB:-ttc}
     volumes:
-      - ../../Data:/data:ro
+      - ../../data:/data:ro
       - ./tools:/tools:ro
     entrypoint: ['bash', '/tools/load_gtfs.sh']
     command: ['/data']
 
-  # One-shot database tasks. Run on demand:
-  #   docker compose run --rm dbtool apply-schema user
-  #   docker compose run --rm dbtool apply-schema all
-  #   docker compose run --rm dbtool reset --confirm
   dbtool:
     image: postgres:16
     profiles: ['tools']
@@ -130,11 +120,6 @@ services:
     entrypoint: ['bash', '/tools/dbtool.sh']
     command: ['help']
 
-  # One-shot schema setup. Runs on every `docker compose up`.
-  # Applies user/, trip/, journey/ in order. Idempotent: tracks which
-  # files have been applied in bootstrap.applied_file; subsequent runs
-  # detect existing schemas and exit in under a second.
-  # Never drops anything.
   bootstrap:
     image: postgres:16
     container_name: ttc-bootstrap
@@ -149,6 +134,7 @@ services:
       PGDATABASE: ${POSTGRES_DB:-ttc}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
       RT_DB_PASSWORD: ${RT_DB_PASSWORD:?set RT_DB_PASSWORD in .env}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?set WORKER_DB_PASSWORD in .env}
       TARGET: ${TARGET:-}
     volumes:
       - ./postgres/init:/schema:ro

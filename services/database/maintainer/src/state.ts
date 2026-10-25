@@ -14,6 +14,10 @@ export interface MaintainerState {
   /** ISO timestamp of the last successful nightly tick. */
   last_nightly_at: string | null;
 
+  /** ISO timestamp of the last successful walk build. */
+  last_walk_build_at: string | null;
+  last_walk_build_status: string | null;
+
   /**
    * A downloaded-but-not-yet-activated feed. We hold it here when its
    * start_date is further in the future than ACTIVATE_DAYS_BEFORE_START.
@@ -40,6 +44,8 @@ const EMPTY: MaintainerState = {
   last_maintain_at: null,
   last_maintain_result: null,
   last_nightly_at: null,
+  last_walk_build_at: null,
+  last_walk_build_status: null,
 };
 
 export class StateStore {

@@ -1,0 +1,39 @@
+services:
+  walker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ttc-walker:latest
+    container_name: ttc-walker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      PBF: /state/osm/toronto-extract.osm.pbf
+      CACHE_DIR: /state/cache
+      GTFS_DIR: /state/gtfs
+      PGHOST: postgres
+      PGUSER: ttc_worker
+      PGPASSWORD: ${WORKER_DB_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-ttc}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      TZ: America/Toronto
+      WALKER_POLL_INTERVAL_S: '15'
+    volumes:
+      - ../../data/osm:/state/osm:ro
+      - ../../data/gtfs:/state/gtfs:ro
+      - walker_cache:/state/cache
+    healthcheck:
+      test: ['CMD', 'pgrep', '-f', 'poll.sh']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  walker_cache:

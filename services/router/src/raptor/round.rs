@@ -24,16 +24,11 @@ impl RoundResult {
         all.dedup();
         all
     }
-
     pub fn is_empty(&self) -> bool {
         self.transit_improved.is_empty() && self.transfer_improved.is_empty()
     }
 }
 
-/// Resolve the effective departure time for a trip-at-stop.
-///
-/// Uses live prediction if it's available, fresh, and within sane bounds.
-/// Falls back to `scheduled` otherwise.
 fn effective_departs(
     scheduled: DateTime<Utc>,
     live: Option<DateTime<Utc>>,
@@ -63,6 +58,7 @@ pub fn expand_round(
     prefs: &UserPrefs,
     weather_multiplier: f32,
     live: &LiveDelays,
+    banned_routes: &[u32],
 ) -> RoundResult {
     let mut result = RoundResult::default();
     let live_ok = !live.feed_version.is_empty() && live.feed_version == graph.feed_version;
@@ -74,14 +70,6 @@ pub fn expand_round(
         }
 
         let board_after = depart_at + chrono::Duration::seconds(from_arrival as i64);
-
-        // Boarding safety margin — only applies when a walk precedes
-        // boarding (from_arrival > 0). If the user is already at the stop
-        // (from_arrival == 0), they board immediately with no buffer.
-        //
-        // Without this, the router happily plans 5-15s connections that
-        // users physically cannot make (walking from stop entrance to
-        // actual boarding point, finding the vehicle, stepping on).
         let boarding_margin = if from_arrival == 0 {
             chrono::Duration::zero()
         } else {
@@ -96,6 +84,11 @@ pub fn expand_round(
             };
 
             for d in departures {
+                // Layer 9: skip banned routes for alternative search
+                if !banned_routes.is_empty() && banned_routes.contains(&d.route_idx) {
+                    continue;
+                }
+
                 let live_pred = if live_ok {
                     live.get(d.trip_idx, epoch_day, d.stop_sequence)
                 } else {
@@ -103,7 +96,6 @@ pub fn expand_round(
                 };
                 let effective = effective_departs(d.departs_at, live_pred, depart_at);
 
-                // Must depart strictly after walk-arrival + safety margin.
                 if effective < board_after_with_margin {
                     continue;
                 }
@@ -161,11 +153,10 @@ pub fn expand_round(
         expanded = result.expanded_count,
         transit_improved = result.transit_improved.len(),
         live_ok,
-        margin_s = prefs.min_connection_s,
+        banned = banned_routes.len(),
         "transit step"
     );
 
-    // Transfer relaxation — unchanged.
     let arrival_array: Vec<u32> = best.iter().map(|s| s.arrival_s).collect();
 
     for &stop_idx in &result.transit_improved {

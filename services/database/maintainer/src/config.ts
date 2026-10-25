@@ -16,6 +16,14 @@ const ConfigSchema = z.object({
   MAINTAIN_HOURS: z.coerce.number().positive().default(6),
   ACTIVATE_DAYS_BEFORE_START: z.coerce.number().int().nonnegative().default(0),
 
+  // Walker integration
+  WALKER_ENABLED: z.coerce.boolean().default(true),
+  WALKER_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(2 * 60 * 60 * 1000),
+
   // Feed source
   CKAN_PACKAGE: z.string().default('merged-gtfs-ttc-routes-and-schedules'),
   GTFS_RESOURCE_NAME: z.string().optional(),

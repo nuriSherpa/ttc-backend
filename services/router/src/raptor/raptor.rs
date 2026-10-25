@@ -67,6 +67,7 @@ pub fn run(
     prefs: &UserPrefs,
     weather_multiplier: f32,
     live: &LiveDelays,
+    banned_routes: &[u32],
 ) -> Vec<Journey> {
     let board_cutoff = depart_at + chrono::Duration::seconds(HORIZON_SECONDS as i64);
 
@@ -86,7 +87,6 @@ pub fn run(
         graph.stops.len()
     ];
 
-    // Round 0: seed with origin walks
     let mut marked: Vec<u32> = Vec::new();
     for c in origin_candidates {
         let est = c.walk_estimate.as_ref().unwrap();
@@ -104,7 +104,6 @@ pub fn run(
         }
     }
 
-    // Rounds 1..N
     let max_rounds = (prefs.max_transfers as u32) + 1;
     let mut r = 0;
     while r < max_rounds && !marked.is_empty() {
@@ -121,6 +120,7 @@ pub fn run(
             prefs,
             weather_multiplier,
             live,
+            banned_routes,
         );
 
         if result.is_empty() {
@@ -129,7 +129,6 @@ pub fn run(
         marked = result.all_improved();
     }
 
-    // Reconstruct candidate journeys
     let mut journeys: Vec<Journey> = Vec::new();
     for c in dest_candidates {
         let st = best[c.stop_idx as usize];
@@ -147,6 +146,7 @@ pub fn run(
     debug!(
         before_filter = journeys.len(),
         dest_candidates = dest_candidates.len(),
+        banned = banned_routes.len(),
         "raptor: candidates generated"
     );
 
@@ -245,20 +245,10 @@ fn reconstruct(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftPolicy {
-    /// Keep journey with earliest absolute arrival per transit chain.
-    /// Used for `leave_at` mode (leave now, arrive as early as possible).
     EarliestArrival,
-    /// Keep journey with latest absolute departure per transit chain.
-    /// Used for `arrive_by` mode (leave as late as possible).
     LatestDeparture,
 }
 
-/// Run RAPTOR at multiple departure offsets and merge results.
-///
-/// **`offsets_s` may be negative** — this enables `arrive_by` mode, where
-/// we search backwards from a deadline. The returned tuple's second element
-/// is the **base departure** for that journey (`anchor + offset`), which
-/// the caller MUST use when calling `assemble()`.
 pub fn run_shifted(
     graph: &Graph,
     origin_candidates: &[Candidate],
@@ -267,12 +257,12 @@ pub fn run_shifted(
     prefs: &UserPrefs,
     weather_multiplier: f32,
     offsets_s: &[i64],
-    live: &crate::graph::live::LiveDelays,
+    live: &LiveDelays,
     policy: ShiftPolicy,
+    banned_routes: &[u32],
 ) -> Vec<(Journey, DateTime<Utc>)> {
     use std::collections::HashMap;
 
-    // chain -> (journey, base_depart, absolute_arrival)
     let mut best: HashMap<Vec<(u32, u32, u32)>, (Journey, DateTime<Utc>, DateTime<Utc>)> =
         HashMap::new();
 
@@ -287,11 +277,11 @@ pub fn run_shifted(
             prefs,
             weather_multiplier,
             live,
+            banned_routes,
         );
 
         for j in journeys {
-            let absolute_arrival =
-                shifted_depart + chrono::Duration::seconds(j.arrive_s as i64);
+            let absolute_arrival = shifted_depart + chrono::Duration::seconds(j.arrive_s as i64);
             let chain = transit_chain(&j);
 
             let replace = match best.get(&chain) {

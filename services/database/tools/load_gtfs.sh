@@ -3,7 +3,10 @@
 #  load_gtfs.sh — load a GTFS folder into the TTC v1.3 schema and activate it
 #
 #  Usage:   ./load_gtfs.sh <gtfs_dir> [feed_version]
-#  Env:     DATABASE_URL   libpq connection string (default: "dbname=ttc")
+#  Env:     DATABASE_URL     libpq connection string (default: "dbname=ttc")
+#           SKIP_ACTIVATE    1 = load core.* + ops.units only, no ref.rebuild,
+#                            no ops.feed flip. Caller (maintainer) runs
+#                            ops.activate_feed() explicitly after walk compute.
 #
 #  Steps:   1. COPY each .txt into an unlogged text staging table (header-driven,
 #              so column order / extra / missing optional columns are fine)
@@ -11,7 +14,10 @@
 #              typed rows (blank -> NULL, GTFS names mapped to core names)
 #           3. Detect units (shapes km vs m) -> ops.units
 #           4. ops.activate_feed()  (rebuild ref.* + flip pointer, atomic)
+#              -- OR, when SKIP_ACTIVATE=1, deferred to maintainer phase 3
 #           5. Mark run ok, GC old feeds, run ops.maintain(), drop staging
+#              -- GC + maintain skipped when SKIP_ACTIVATE=1 (would fail on
+#                 partially-loaded feed; nightly MAINTAIN_HOURS handles it)
 #
 #  Safe to re-run with the same feed_version (idempotent reload).
 # ============================================================================
@@ -21,6 +27,7 @@ DIR="${1:?Usage: $0 <gtfs_dir> [feed_version]}"
 FEED="${2:-ttc-$(date +%Y%m%d)}"
 DSN="${DATABASE_URL:-dbname=ttc}"
 DIR="$(cd "$DIR" && pwd)"
+SKIP_ACTIVATE="${SKIP_ACTIVATE:-0}"
 
 psql_() { psql "$DSN" -X -q -v ON_ERROR_STOP=1 "$@"; }
 
@@ -32,6 +39,7 @@ done
 
 echo "==> feed_version: $FEED"
 echo "==> source dir:   $DIR"
+echo "==> skip_activate: $SKIP_ACTIVATE"
 
 # ---------------------------------------------------------------------------
 #  Helper functions (idempotent)
@@ -263,23 +271,39 @@ COMMIT;
 SQL
 
 # ---------------------------------------------------------------------------
-#  3-5. Units, activate, bookkeeping
+#  3-5. Units, activate (or defer), bookkeeping
 # ---------------------------------------------------------------------------
 echo "==> detecting units"
 psql_ -v feed="$FEED" <<'SQL'
 SELECT ops.detect_units(:'feed');
 SQL
 
-echo "==> activating (rebuild ref.* + flip pointer; this is the slow step)"
-psql_ -v feed="$FEED" <<'SQL'
+if [[ "$SKIP_ACTIVATE" == "1" ]]; then
+  echo "==> SKIP_ACTIVATE=1: loaded $FEED to core.* + ops.units, activation deferred"
+else
+  echo "==> activating (rebuild ref.* + flip pointer; this is the slow step)"
+  psql_ -v feed="$FEED" <<'SQL'
 \timing on
 SET work_mem = '256MB';
 SET maintenance_work_mem = '1GB';
 SELECT ops.activate_feed('ttc', :'feed', 14);
 SQL
+fi
 
-psql_ -v feed="$FEED" -v run_id="$RUN_ID" <<'SQL'
-UPDATE ops.run SET status = 'ok', finished_at = now(),
+if [[ "$SKIP_ACTIVATE" == "1" ]]; then
+  psql_ -v feed="$FEED" -v run_id="$RUN_ID" <<'SQL'
+UPDATE ops.run SET status='ok', finished_at=now(),
+  rows = jsonb_build_object(
+    'stops',      (SELECT count(*) FROM core.stops      WHERE feed_version = :'feed'),
+    'trips',      (SELECT count(*) FROM core.trips      WHERE feed_version = :'feed'),
+    'stop_times', (SELECT count(*) FROM core.stop_times WHERE feed_version = :'feed'),
+    'departures', 0)
+WHERE id = :run_id;
+DROP SCHEMA stg CASCADE;
+SQL
+else
+  psql_ -v feed="$FEED" -v run_id="$RUN_ID" <<'SQL'
+UPDATE ops.run SET status='ok', finished_at=now(),
   rows = jsonb_build_object(
     'stops',      (SELECT count(*) FROM core.stops      WHERE feed_version = :'feed'),
     'trips',      (SELECT count(*) FROM core.trips      WHERE feed_version = :'feed'),
@@ -290,5 +314,10 @@ SELECT ops.gc_old_feeds('ttc', 2) AS core_rows_gced;
 SELECT jsonb_pretty(ops.maintain()) AS maintain;
 DROP SCHEMA stg CASCADE;
 SQL
+fi
 
-echo "==> done: $FEED is active"
+if [[ "$SKIP_ACTIVATE" == "1" ]]; then
+  echo "==> done: $FEED loaded to core.* (activation deferred)"
+else
+  echo "==> done: $FEED is active"
+fi

@@ -9,6 +9,7 @@ import { findGtfsResource } from '../ckan.js';
 import { downloadZip, extractZip, readFeedInfo } from '../gtfs-feed.js';
 import { runLoader } from '../loader.js';
 import { getActiveFeedVersion } from '../pg.js';
+import { enqueueWalkBuild, waitForWalkBuild } from '../walk-build.js';
 
 /** Days between now and `isoDate` (YYYY-MM-DD). */
 function daysUntil(isoDate: string): number {
@@ -17,6 +18,72 @@ function daysUntil(isoDate: string): number {
   const today = new Date();
   const todayUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
   return Math.round((target - todayUtc) / 86_400_000);
+}
+
+/**
+ * Three-phase feed activation:
+ *
+ *   Phase 1 (load):  load_gtfs.sh SKIP_ACTIVATE=1 — stages CSVs to core.*,
+ *                    detects units to ops.units. Does NOT touch ref.* and
+ *                    does NOT flip ops.feed. OLD FEED STILL SERVING.
+ *
+ *   Phase 2 (walk):  enqueueWalkBuild + waitForWalkBuild — walker computes
+ *                    ref.transfer_pairs + ref.walk_pairs for new feed.
+ *                    OLD FEED STILL SERVING.
+ *
+ *   Phase 3 (activate): SELECT ops.activate_feed(feed) — rebuilds ref.*,
+ *                    flips ops.feed atomically. NEW FEED ACTIVE.
+ *
+ * If phase 2 fails or times out, ops.feed stays on old feed, and the next
+ * hourly tick retries from phase 1 (idempotent — load_gtfs.sh deletes and
+ * re-inserts core rows per feed_version).
+ */
+async function loadAndActivate(
+  cfg: Config,
+  pg: Pool,
+  state: StateStore,
+  log: Logger,
+  feedVersion: string,
+): Promise<void> {
+  // ---- Phase 1 ----
+  log.info({ feedVersion }, 'phase 1/3: loading GTFS to core.*');
+  await runLoader(cfg.LOADER_SCRIPT, cfg.GTFS_DIR, feedVersion, log, {
+    skipActivate: true,
+  });
+
+  // ---- Phase 2 ----
+  if (cfg.WALKER_ENABLED) {
+    log.info({ feedVersion }, 'phase 2/3: computing walk paths');
+    const t0 = Date.now();
+    try {
+      await enqueueWalkBuild(pg, feedVersion, log);
+      await waitForWalkBuild(pg, feedVersion, cfg.WALKER_TIMEOUT_MS, log);
+      await state.update({
+        last_walk_build_at: new Date().toISOString(),
+        last_walk_build_status: 'ok',
+      });
+      log.info(
+        { feedVersion, duration_s: Math.round((Date.now() - t0) / 1000) },
+        'phase 2/3: walk paths ready',
+      );
+    } catch (err) {
+      await state.update({
+        last_walk_build_at: new Date().toISOString(),
+        last_walk_build_status: 'failed',
+      });
+      throw err;
+    }
+  } else {
+    log.warn(
+      { feedVersion },
+      'phase 2/3: WALKER_ENABLED=false — skipping walk compute, activating with current footpaths',
+    );
+  }
+
+  // ---- Phase 3 ----
+  log.info({ feedVersion }, 'phase 3/3: rebuilding ref.* + flipping ops.feed');
+  await pg.query("SELECT ops.activate_feed('ttc', $1, 14)", [feedVersion]);
+  log.info({ feedVersion }, 'phase 3/3: feed activated');
 }
 
 export async function runUpdateCheck(
@@ -40,7 +107,7 @@ export async function runUpdateCheck(
     }
 
     // 2. If we've seen this exact resource before AND we have no pending feed,
-    //    there's nothing to do. (We still update last_check_at below.)
+    //    there's nothing to do.
     const alreadySeen = s.last_modified_seen === resource.last_modified;
     const hasPending = s.pending !== null;
 
@@ -50,7 +117,7 @@ export async function runUpdateCheck(
       return;
     }
 
-    // 3. If a pending feed exists, decide whether to activate it now.
+    // 3. Pending feed — is it due for activation?
     if (hasPending) {
       const p = s.pending!;
       const days = daysUntil(p.start_date);
@@ -60,27 +127,29 @@ export async function runUpdateCheck(
           'activating pending feed',
         );
         try {
-          await runLoader(cfg.LOADER_SCRIPT, cfg.GTFS_DIR, p.feed_version, log);
+          await loadAndActivate(cfg, pg, state, log, p.feed_version);
           await state.update({
             active_feed_version: p.feed_version,
             pending: null,
             last_check_at: new Date().toISOString(),
           });
         } catch (err) {
-          log.error({ err: String((err as Error).message) }, 'failed to activate pending feed');
+          log.error(
+            { err: String((err as Error).message), feed_version: p.feed_version },
+            'pending feed activation failed — will retry next tick',
+          );
           // Leave pending in place; retry next tick.
         }
         return;
-      } else {
-        log.info(
-          { feed_version: p.feed_version, start_date: p.start_date, days },
-          'pending feed not yet due',
-        );
-        // Fall through: also check whether CKAN has something newer.
       }
+      log.info(
+        { feed_version: p.feed_version, start_date: p.start_date, days },
+        'pending feed not yet due',
+      );
+      // Fall through: also check whether CKAN has something newer.
     }
 
-    // 4. Fresh download path: new resource on CKAN.
+    // 4. Fresh download path.
     const zipPath = join(cfg.STATE_DIR, 'gtfs.zip');
     await downloadZip(resource.url, zipPath, log);
     await extractZip(zipPath, cfg.GTFS_DIR, log);
@@ -88,7 +157,7 @@ export async function runUpdateCheck(
     const info = await readFeedInfo(cfg.GTFS_DIR);
     log.info(info, 'downloaded feed metadata');
 
-    // 5. Is it already active?
+    // 5. Already active?
     const active = await getActiveFeedVersion(pg);
     if (active === info.feed_version) {
       log.info({ feed_version: info.feed_version }, 'feed already active, skipping load');
@@ -100,7 +169,7 @@ export async function runUpdateCheck(
       return;
     }
 
-    // 6. Is it too far in the future?
+    // 6. Too far in the future?
     const days = daysUntil(info.start_date);
     if (days > cfg.ACTIVATE_DAYS_BEFORE_START) {
       log.info(
@@ -120,9 +189,9 @@ export async function runUpdateCheck(
       return;
     }
 
-    // 7. Activate now.
+    // 7. Activate now — three-phase.
     try {
-      await runLoader(cfg.LOADER_SCRIPT, cfg.GTFS_DIR, info.feed_version, log);
+      await loadAndActivate(cfg, pg, state, log, info.feed_version);
       await state.update({
         last_check_at: new Date().toISOString(),
         last_modified_seen: resource.last_modified,
@@ -133,16 +202,13 @@ export async function runUpdateCheck(
     } catch (err) {
       log.error(
         { err: String((err as Error).message), feed_version: info.feed_version },
-        'failed to load new feed',
+        'failed to activate new feed — will retry next tick',
       );
-      // Keep last_modified_seen as-is so next tick retries the same download.
+      // Do NOT update last_modified_seen — retry from phase 1 next tick.
       await state.update({ last_check_at: new Date().toISOString() });
       throw err;
     }
   } finally {
-    // Always runs, on every path — fast-path (loader just activated)
-    // and self-heal (missed an earlier export for any reason).
-    // No-op if meta:static.feed_version already matches ops.feed.feed_version.
     try {
       await ensureStaticExport(pg, redis, log);
     } catch (err) {

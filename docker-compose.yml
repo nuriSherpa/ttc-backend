@@ -3,7 +3,9 @@
 name: ttc
 
 include:
+  - services/walker/compose.yml
   - services/database/compose.yml
   # - services/api/compose.yml                 # Node backend API      (later)
   - services/realtime-ingester/compose.yml # GTFS-RT -> Postgres/Redis (later)
   - services/weather/compose.yml
+  - services/router/compose.yml # Rust routing engine
