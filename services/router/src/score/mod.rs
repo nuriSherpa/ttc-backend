@@ -15,26 +15,32 @@ use chrono::{DateTime, Utc};
 use crate::graph::reliability::ReliabilityCache;
 use crate::journey::types::{JourneyResponse, ResponseLeg};
 
+/// Global multiplier for the reliability dimension weight.
+/// Set to 0.10 to reduce reliability influence by 90% while the
+/// `stats.route_reliability` table accumulates real historical data.
+/// Set to 0.0 to disable entirely. Raise to 1.0 once data is mature.
+const RELIABILITY_WEIGHT_MULTIPLIER: f64 = 0.10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeMode {
     LeaveAt,
     ArriveBy,
 }
 
-pub struct ScoreContext {
+pub struct ScoreContext<'a> {
     pub requested_depart_at: DateTime<Utc>,
     pub requested_arrive_at: Option<DateTime<Utc>>,
     pub mode: TimeMode,
     pub max_walk_m: i32,
     pub hour: u8,
     pub day_type: String,
-    pub reliability: Option<ReliabilityCache>,
+    pub reliability: Option<&'a ReliabilityCache>,
 }
 
 pub fn score(
     journeys: Vec<JourneyResponse>,
     preset: Preset,
-    ctx: &ScoreContext,
+    ctx: &ScoreContext<'_>,
 ) -> Vec<ScoredJourney> {
     if journeys.is_empty() {
         return Vec::new();
@@ -118,12 +124,13 @@ pub fn score(
                 });
             }
 
-            if let Some(cache) = ctx.reliability.as_ref() {
+            // ── RELIABILITY: weight multiplied by RELIABILITY_WEIGHT_MULTIPLIER ──
+            if let Some(cache) = ctx.reliability {
                 if let Some((s, r)) = reliability::score(&j, cache, ctx.hour, &ctx.day_type) {
                     reasons.push(ScoreReason {
                         dimension: "reliability",
                         score: s,
-                        weight: weights.reliability,
+                        weight: weights.reliability * RELIABILITY_WEIGHT_MULTIPLIER,
                         reason: r,
                     });
                 }
@@ -185,16 +192,6 @@ fn first_departure(j: &JourneyResponse) -> Option<DateTime<Utc>> {
 // Layer 9 — dominance filter
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Drop any journey that is strictly worse than another on all key dimensions.
-///
-/// `A` dominates `B` when:
-///   - A.score ≥ B.score
-///   - A.total_seconds ≤ B.total_seconds
-///   - A.total_walk_m ≤ B.total_walk_m
-///   - A.real_transfers ≤ B.real_transfers
-///   - at least one of the above is strictly better
-///
-/// Result is a Pareto frontier sorted by score desc.
 pub fn dominance_filter(mut journeys: Vec<ScoredJourney>) -> Vec<ScoredJourney> {
     if journeys.len() <= 1 {
         return journeys;

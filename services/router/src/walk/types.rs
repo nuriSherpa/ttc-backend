@@ -10,6 +10,7 @@ pub struct WalkEstimate {
     pub walk_m: f64,
     pub confidence: f64,
     pub breakdown: WalkBreakdown,
+    pub shape: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

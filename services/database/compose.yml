@@ -140,7 +140,3 @@ services:
       - ./postgres/init:/schema:ro
       - ./tools:/tools:ro
     entrypoint: ['bash', '/tools/bootstrap.sh']
-
-volumes:
-  pgdata:
-  maintainer_state:

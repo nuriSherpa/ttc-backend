@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use chrono_tz::America::Toronto;
+use rayon::prelude::*;
 use serde::Serialize;
-use tracing::{debug, trace};
+use tracing::trace;
 
 use crate::context::loader::UserPrefs;
 use crate::gates::types::Candidate;
@@ -9,7 +10,7 @@ use crate::graph::live::LiveDelays;
 use crate::graph::Graph;
 use super::{pareto, round};
 
-pub const HORIZON_SECONDS: u32 = 4 * 3600;
+pub const HORIZON_SECONDS: u32 = 6 * 3600;
 pub const INF: u32 = u32::MAX;
 pub const DEFAULT_INTER_STOP_S: i32 = 60;
 pub const MAX_PARETO_CANDIDATES: usize = 5;
@@ -89,7 +90,10 @@ pub fn run(
 
     let mut marked: Vec<u32> = Vec::new();
     for c in origin_candidates {
-        let est = c.walk_estimate.as_ref().unwrap();
+        // A candidate without a walk estimate is skipped instead of panicking.
+        let Some(est) = c.walk_estimate.as_ref() else {
+            continue;
+        };
         let idx = c.stop_idx as usize;
         if est.seconds < best[idx].arrival_s {
             best[idx] = StopState {
@@ -100,7 +104,10 @@ pub fn run(
                 board_departs_s: 0,
                 walk_m: est.walk_m,
             };
-            marked.push(c.stop_idx);
+            // Dedupe while preserving order (keeps tie-breaking identical).
+            if !marked.contains(&c.stop_idx) {
+                marked.push(c.stop_idx);
+            }
         }
     }
 
@@ -129,13 +136,20 @@ pub fn run(
         marked = result.all_improved();
     }
 
+    let reached = dest_candidates
+        .iter()
+        .filter(|c| best[c.stop_idx as usize].arrival_s != INF)
+        .count();
+
     let mut journeys: Vec<Journey> = Vec::new();
     for c in dest_candidates {
         let st = best[c.stop_idx as usize];
         if st.arrival_s == INF {
             continue;
         }
-        let est = c.walk_estimate.as_ref().unwrap();
+        let Some(est) = c.walk_estimate.as_ref() else {
+            continue;
+        };
         let final_arrival = st.arrival_s + est.seconds;
 
         if let Some(j) = reconstruct(&best, c, est.seconds, est.walk_m, final_arrival) {
@@ -143,14 +157,22 @@ pub fn run(
         }
     }
 
-    debug!(
-        before_filter = journeys.len(),
-        dest_candidates = dest_candidates.len(),
+    let reconstructed = journeys.len();
+    let out = pareto::filter(journeys, MAX_PARETO_CANDIDATES);
+
+    tracing::info!(
+        rounds_run = r,
+        max_rounds,
+        origins = origin_candidates.len(),
+        dests = dest_candidates.len(),
+        reached,
+        reconstructed,
+        after_pareto = out.len(),
         banned = banned_routes.len(),
-        "raptor: candidates generated"
+        "raptor diag"
     );
 
-    pareto::filter(journeys, MAX_PARETO_CANDIDATES)
+    out
 }
 
 fn reconstruct(
@@ -165,7 +187,16 @@ fn reconstruct(
     let mut num_transfers: u8 = 0;
     let mut cursor = dest_stop;
 
+    // Guard against parent-pointer cycles.
+    let max_steps = best.len();
+    let mut steps = 0usize;
+
     while best[cursor as usize].kind != TripKind::Origin {
+        steps += 1;
+        if steps > max_steps {
+            return None;
+        }
+
         let st = best[cursor as usize];
         if st.from_stop == u32::MAX {
             return None;
@@ -261,44 +292,69 @@ pub fn run_shifted(
     policy: ShiftPolicy,
     banned_routes: &[u32],
 ) -> Vec<(Journey, DateTime<Utc>)> {
+    use std::collections::hash_map::Entry;
     use std::collections::HashMap;
+
+    // Run every offset in parallel. `collect` keeps offset order, so the merge
+    // below sees the same sequence as the old sequential loop.
+    // If this fails to compile because a type isn't `Sync`, change
+    // `par_iter()` to `iter()` and drop the rayon import.
+    let per_offset: Vec<(DateTime<Utc>, Vec<Journey>)> = offsets_s
+        .par_iter()
+        .map(|&offset| {
+            let shifted_depart = anchor + chrono::Duration::seconds(offset);
+            let journeys = run(
+                graph,
+                origin_candidates,
+                dest_candidates,
+                shifted_depart,
+                prefs,
+                weather_multiplier,
+                live,
+                banned_routes,
+            );
+            (shifted_depart, journeys)
+        })
+        .collect();
 
     let mut best: HashMap<Vec<(u32, u32, u32)>, (Journey, DateTime<Utc>, DateTime<Utc>)> =
         HashMap::new();
 
-    for &offset in offsets_s {
-        let shifted_depart = anchor + chrono::Duration::seconds(offset);
-
-        let journeys = run(
-            graph,
-            origin_candidates,
-            dest_candidates,
-            shifted_depart,
-            prefs,
-            weather_multiplier,
-            live,
-            banned_routes,
-        );
-
+    for (shifted_depart, journeys) in per_offset {
         for j in journeys {
             let absolute_arrival = shifted_depart + chrono::Duration::seconds(j.arrive_s as i64);
             let chain = transit_chain(&j);
 
-            let replace = match best.get(&chain) {
-                None => true,
-                Some((_, prev_base, prev_arrival)) => match policy {
-                    ShiftPolicy::EarliestArrival => absolute_arrival < *prev_arrival,
-                    ShiftPolicy::LatestDeparture => shifted_depart > *prev_base,
-                },
-            };
-
-            if replace {
-                best.insert(chain, (j, shifted_depart, absolute_arrival));
+            match best.entry(chain) {
+                Entry::Vacant(v) => {
+                    v.insert((j, shifted_depart, absolute_arrival));
+                }
+                Entry::Occupied(mut o) => {
+                    let (prev_base, prev_arrival) = {
+                        let v = o.get();
+                        (v.1, v.2)
+                    };
+                    let replace = match policy {
+                        ShiftPolicy::EarliestArrival => absolute_arrival < prev_arrival,
+                        ShiftPolicy::LatestDeparture => shifted_depart > prev_base,
+                    };
+                    if replace {
+                        o.insert((j, shifted_depart, absolute_arrival));
+                    }
+                }
             }
         }
     }
 
-    best.into_values().map(|(j, base, _)| (j, base)).collect()
+    // Deterministic output order (HashMap order is random).
+    let mut out: Vec<(Journey, DateTime<Utc>, DateTime<Utc>)> = best.into_values().collect();
+    out.sort_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then(a.0.num_transfers.cmp(&b.0.num_transfers))
+            .then(a.1.cmp(&b.1))
+    });
+
+    out.into_iter().map(|(j, base, _)| (j, base)).collect()
 }
 
 fn transit_chain(j: &Journey) -> Vec<(u32, u32, u32)> {

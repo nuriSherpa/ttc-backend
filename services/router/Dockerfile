@@ -1,10 +1,15 @@
 FROM rust:1.90-slim AS build
+
+# 1. ADD protobuf-compiler HERE
+RUN apt-get update && apt-get install -y pkg-config libssl-dev protobuf-compiler && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
-
+# 2. COPY build.rs and proto/ BEFORE building
 COPY Cargo.toml Cargo.lock* ./
-# Dependency-cache layer: empty main + build
+COPY build.rs ./
+COPY proto ./proto
+
 RUN mkdir src && echo "fn main(){}" > src/main.rs && cargo build --release
 
 COPY src ./src

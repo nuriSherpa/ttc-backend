@@ -14,5 +14,8 @@ services:
       PGDSN: 'postgres://ttc_router:${ROUTER_DB_PASSWORD}@postgres:5432/ttc?sslmode=disable'
       REDIS_URL: 'redis://redis:6379'
       INTERNAL_TOKEN: '${INTERNAL_TOKEN}'
+      WALKGRAPH_DIR: /data/walkgraph
+    volumes:
+      - walkgraph:/data/walkgraph:ro
     ports:
       - '127.0.0.1:8081:8081'

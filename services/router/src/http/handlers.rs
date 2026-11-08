@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -15,6 +15,11 @@ use crate::http::middleware::check_internal_token;
 use crate::AppState;
 
 use axum::extract::Query;
+
+/// How many nearest stops get a real OSM route + geometry.
+const MAX_REAL_ROUTES: usize = 15;
+/// Python's router has no darkness penalty. Keep false to match it exactly.
+const ROUTE_DARK_PENALTY: bool = false;
 
 #[derive(Deserialize)]
 pub struct PlanRequest {
@@ -49,8 +54,6 @@ pub struct PlanMeta {
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let pg_ok = sqlx::query("SELECT 1").fetch_one(&state.pg).await.is_ok();
 
-    // Use AsyncCommands::get (proven working in load_user_prefs) instead of
-    // query_async(PING), which has runtime issues on ConnectionManager clones.
     let redis_ok = {
         let mut r = state.redis.clone();
         match r.get::<_, Option<String>>("__health_probe__").await {
@@ -105,10 +108,9 @@ pub async fn graph_status(
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Layer 9 — route-signature helpers
+// Route-signature helpers
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Route IDs in transit-leg order. Used for banned-route search input.
 fn primary_route_ids(journey: &crate::journey::types::JourneyResponse) -> Vec<String> {
     use crate::journey::types::ResponseLeg;
     journey
@@ -121,28 +123,226 @@ fn primary_route_ids(journey: &crate::journey::types::JourneyResponse) -> Vec<St
         .collect()
 }
 
-/// Same as primary_route_ids, kept separate to make intent clear at call sites
-/// that use it for deduplication (drop fake alternatives that only differ by trip).
 fn route_chain(journey: &crate::journey::types::JourneyResponse) -> Vec<String> {
-    use crate::journey::types::ResponseLeg;
-    journey
-        .legs
-        .iter()
-        .filter_map(|leg| match leg {
-            ResponseLeg::Transit(t) => Some(t.route.route_id.clone()),
-            _ => None,
-        })
-        .collect()
+    primary_route_ids(journey)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Internal pipeline helper — standalone async fn
+// Per-leg reliability + live occupancy
+// ────────────────────────────────────────────────────────────────────────────
+
+fn attach_reliability(
+    journey: &mut crate::journey::types::JourneyResponse,
+    cache: &crate::graph::reliability::ReliabilityCache,
+    day_type: &str,
+) {
+    use crate::journey::types::ResponseLeg;
+
+    for leg in &mut journey.legs {
+        if let ResponseLeg::Transit(t) = leg {
+            let hour = t
+                .depart_at
+                .with_timezone(&chrono_tz::America::Toronto)
+                .hour() as u8;
+            t.reliability_pct =
+                crate::score::reliability::lookup(cache, &t.route.route_id, day_type, hour);
+        }
+    }
+}
+
+fn occupancy_from_code(code: i32) -> Option<(&'static str, u8)> {
+    match code {
+        0 => Some(("EMPTY", 0)),
+        1 => Some(("MANY_SEATS_AVAILABLE", 1)),
+        2 => Some(("FEW_SEATS_AVAILABLE", 2)),
+        3 => Some(("STANDING_ROOM_ONLY", 3)),
+        4 => Some(("CRUSHED_STANDING_ROOM_ONLY", 4)),
+        5 => Some(("FULL", 5)),
+        6 => Some(("NOT_ACCEPTING_PASSENGERS", 5)),
+        _ => None,
+    }
+}
+
+async fn attach_occupancy(pg: &sqlx::PgPool, journeys: &mut [crate::score::ScoredJourney]) {
+    use crate::journey::types::{Occupancy, ResponseLeg};
+    use std::collections::HashMap;
+
+    let soon = Utc::now() + chrono::Duration::minutes(30);
+
+    let mut ids: Vec<String> = Vec::new();
+    for s in journeys.iter() {
+        for leg in &s.journey.legs {
+            if let ResponseLeg::Transit(t) = leg {
+                if t.depart_at <= soon {
+                    ids.push(t.trip_id.clone());
+                }
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return;
+    }
+
+    let rows: Vec<(String, i32, DateTime<Utc>)> = match sqlx::query_as(
+        r#"
+        SELECT trip_id, occupancy::int4, received_at
+        FROM rt.vehicle_latest
+        WHERE trip_id = ANY($1)
+          AND occupancy IS NOT NULL
+          AND received_at > now() - interval '5 minutes'
+        "#,
+    )
+    .bind(&ids)
+    .fetch_all(pg)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(err = %e, "occupancy lookup failed");
+            return;
+        }
+    };
+
+    let by_trip: HashMap<String, (i32, DateTime<Utc>)> =
+        rows.into_iter().map(|(t, o, a)| (t, (o, a))).collect();
+
+    for s in journeys.iter_mut() {
+        for leg in &mut s.journey.legs {
+            if let ResponseLeg::Transit(t) = leg {
+                if t.depart_at > soon {
+                    continue;
+                }
+                if let Some(&(code, as_of)) = by_trip.get(&t.trip_id) {
+                    if let Some((label, level)) = occupancy_from_code(code) {
+                        t.occupancy = Some(Occupancy {
+                            status: label.to_string(),
+                            level,
+                            as_of,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Candidate preparation
+// ────────────────────────────────────────────────────────────────────────────
+
+struct Candidates {
+    origin: Vec<crate::gates::types::Candidate>,
+    dest: Vec<crate::gates::types::Candidate>,
+}
+
+async fn prepare_candidates(
+    graph: &crate::graph::Graph,
+    walk: &crate::graph::walk::WalkGraph,
+    weather: &crate::graph::weather::WeatherCache,
+    prefs: &crate::context::loader::UserPrefs,
+    preset: crate::score::Preset,
+    origin: &LatLon,
+    destination: &LatLon,
+    anchor: DateTime<Utc>,
+) -> (Candidates, f64) {
+    let walk_margin = (prefs.max_walk_m as f64) / prefs.detour_factor.max(1.0) + 50.0;
+    let radius = match preset {
+        crate::score::Preset::Fastest => walk_margin.max(1000.0),
+        _ => walk_margin.max(400.0),
+    };
+    let (o, d) = tokio::join!(
+        build_candidates(graph, walk, weather, prefs, origin.lat, origin.lon, radius, anchor),
+        build_candidates(graph, walk, weather, prefs, destination.lat, destination.lon, radius, anchor),
+    );
+    (Candidates { origin: o, dest: d }, radius)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Walk-only option (real OSM path)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Builds a walk-only journey from the OSM walk graph. Returns None when the
+/// trip is too long to walk or no OSM path exists (never a straight line).
+async fn walk_only_option(
+    walk: &crate::graph::walk::WalkGraph,
+    weather: &crate::graph::weather::WeatherCache,
+    prefs: &crate::context::loader::UserPrefs,
+    origin: &LatLon,
+    destination: &LatLon,
+    anchor: DateTime<Utc>,
+    time_mode: crate::score::TimeMode,
+    weather_multiplier: f32,
+) -> Option<crate::journey::types::JourneyResponse> {
+    let direct_m = haversine_m(origin.lat, origin.lon, destination.lat, destination.lon);
+    let cap = (prefs.max_walk_m as f64).max(2500.0);
+    // cheap pre-filter so the graph search only runs for plausible walks
+    if direct_m * prefs.detour_factor > cap * 1.5 {
+        return None;
+    }
+
+    let env = route_env(weather_multiplier as f64, anchor);
+    let real = tokio::task::block_in_place(|| {
+        walk.walk_between(
+            (origin.lat, origin.lon),
+            (destination.lat, destination.lon),
+            env,
+        )
+    });
+    let Some(r) = real else {
+        tracing::warn!("walk_between returned None: no OSM path, skipping walk-only option");
+        return None;
+    };
+
+    let ctx = crate::walk::types::WalkContext {
+        from_lat: origin.lat,
+        from_lon: origin.lon,
+        to_lat: destination.lat,
+        to_lon: destination.lon,
+        raw_distance_m: r.distance_m / prefs.detour_factor.max(1.0),
+        depart_at: anchor,
+        user: prefs,
+        weather,
+    };
+    let est = crate::walk::pipeline::estimate(&ctx).await;
+    if est.walk_m > cap {
+        return None;
+    }
+
+    let depart = match time_mode {
+        crate::score::TimeMode::ArriveBy => anchor - chrono::Duration::seconds(est.seconds as i64),
+        crate::score::TimeMode::LeaveAt => anchor,
+    };
+
+    // Exact origin and destination points at the ends of the OSM path.
+    let mut shape: Vec<[f64; 2]> = Vec::with_capacity(r.geometry.len() + 2);
+    shape.push([origin.lat, origin.lon]);
+    shape.extend(r.geometry.iter().copied());
+    shape.push([destination.lat, destination.lon]);
+
+    Some(make_walk_only_journey(
+        depart,
+        origin,
+        destination,
+        est.walk_m,
+        est.seconds,
+        est.breakdown,
+        Some(shape),
+    ))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Internal pipeline helper
 // ────────────────────────────────────────────────────────────────────────────
 #[allow(clippy::too_many_arguments)]
 async fn run_plan_pipeline(
     graph: &crate::graph::Graph,
+    walk: &crate::graph::walk::WalkGraph,
     weather: &crate::graph::weather::WeatherCache,
     reliability: &crate::graph::reliability::ReliabilityCache,
+    cands: &Candidates,
+    radius: f64,
     origin: &LatLon,
     destination: &LatLon,
     anchor: DateTime<Utc>,
@@ -160,35 +360,16 @@ async fn run_plan_pipeline(
     use crate::raptor::raptor::ShiftPolicy;
     use crate::score::ScoreContext;
 
-    let walk_margin =
-        (effective_prefs.max_walk_m as f64) / effective_prefs.detour_factor.max(1.0) + 50.0;
-    let radius = match preset {
-        crate::score::Preset::Fastest => walk_margin.max(1000.0),
-        _ => walk_margin.max(400.0),
+    let mut assembled: Vec<crate::journey::types::JourneyResponse> = Vec::new();
+    // Only reported if neither transit nor walking works.
+    let mut pending_warning: Option<String> = None;
+
+    let arrive_deadline = match time_mode {
+        crate::score::TimeMode::ArriveBy => Some(anchor),
+        crate::score::TimeMode::LeaveAt => None,
     };
 
-    let origin_candidates = build_candidates(
-        graph,
-        weather,
-        effective_prefs,
-        origin.lat,
-        origin.lon,
-        radius,
-        anchor,
-    )
-    .await;
-    let dest_candidates = build_candidates(
-        graph,
-        weather,
-        effective_prefs,
-        destination.lat,
-        destination.lon,
-        radius,
-        anchor,
-    )
-    .await;
-
-    if origin_candidates.is_empty() || dest_candidates.is_empty() {
+    if cands.origin.is_empty() || cands.dest.is_empty() {
         let nearest = graph
             .geo_index
             .nearest(destination.lat, destination.lon, radius * 2.0, 1);
@@ -196,93 +377,94 @@ async fn run_plan_pipeline(
             .first()
             .map(|(_, m)| format!("nearest stop {:.0}m from destination", m))
             .unwrap_or_else(|| "no stops within expanded radius".to_string());
-        warnings.push(format!(
+        pending_warning = Some(format!(
             "No stops reachable at destination within {}m walk. {}.",
             effective_prefs.max_walk_m, hint
         ));
-        return Vec::new();
-    }
+    } else {
+        let (offsets, policy) = match time_mode {
+            crate::score::TimeMode::LeaveAt => (
+                if banned_routes.is_empty() {
+                    vec![0, 300, 600, 900]
+                } else {
+                    vec![0, 600]
+                },
+                ShiftPolicy::EarliestArrival,
+            ),
+            crate::score::TimeMode::ArriveBy => {
+                let offsets: Vec<i64> = (-24..=0).map(|i| i * 300).collect();
+                (offsets, ShiftPolicy::LatestDeparture)
+            }
+        };
 
-    let (offsets, policy, arrive_deadline) = match time_mode {
-        crate::score::TimeMode::LeaveAt => (
-            vec![0, 300, 600, 900],
-            ShiftPolicy::EarliestArrival,
-            None,
-        ),
-        crate::score::TimeMode::ArriveBy => {
-            let offsets: Vec<i64> = (-24..=0).map(|i| i * 300).collect();
-            (offsets, ShiftPolicy::LatestDeparture, Some(anchor))
-        }
-    };
-
-    let mut shifted = crate::raptor::raptor::run_shifted(
-        graph,
-        &origin_candidates,
-        &dest_candidates,
-        anchor,
-        effective_prefs,
-        weather_multiplier,
-        &offsets,
-        live,
-        policy,
-        banned_routes,
-    );
-
-    if let Some(deadline) = arrive_deadline {
-        shifted.retain(|(j, base)| {
-            let arrival = *base + chrono::Duration::seconds(j.arrive_s as i64);
-            arrival <= deadline
-        });
-    }
-
-    if shifted.is_empty() {
-        warnings.push(format!(
-            "No route found departing at this hour within transfer limit ({}).",
-            effective_prefs.max_transfers
-        ));
-        return Vec::new();
-    }
-
-    let mut assembled: Vec<crate::journey::types::JourneyResponse> = shifted
-        .iter()
-        .map(|(j, base)| {
-            crate::journey::assemble::assemble(
+        let mut shifted = tokio::task::block_in_place(|| {
+            crate::raptor::raptor::run_shifted(
                 graph,
-                j,
-                *base,
-                origin,
-                destination,
-                &origin_candidates,
-                &dest_candidates,
-            )
-        })
-        .collect();
-
-    if apply_walk_only {
-        let direct_m = haversine_m(origin.lat, origin.lon, destination.lat, destination.lon);
-        let walk_m = direct_m * effective_prefs.detour_factor;
-        let walk_only_cap = (effective_prefs.max_walk_m as f64).max(2500.0);
-        if walk_m <= walk_only_cap {
-            let walk_ctx = crate::walk::types::WalkContext {
-                from_lat: origin.lat,
-                from_lon: origin.lon,
-                to_lat: destination.lat,
-                to_lon: destination.lon,
-                raw_distance_m: direct_m,
-                depart_at: anchor,
-                user: effective_prefs,
-                weather,
-            };
-            let est = crate::walk::pipeline::estimate(&walk_ctx).await;
-            assembled.push(make_walk_only_journey(
+                &cands.origin,
+                &cands.dest,
                 anchor,
-                origin,
-                destination,
-                est.walk_m,
-                est.seconds,
-                est.breakdown,
-            ));
+                effective_prefs,
+                weather_multiplier,
+                &offsets,
+                live,
+                policy,
+                banned_routes,
+            )
+        });
+
+        if let Some(deadline) = arrive_deadline {
+            shifted.retain(|(j, base)| {
+                let arrival = *base + chrono::Duration::seconds(j.arrive_s as i64);
+                arrival <= deadline
+            });
         }
+
+        if shifted.is_empty() {
+            pending_warning = Some(format!(
+                "No route found departing at this hour within transfer limit ({}).",
+                effective_prefs.max_transfers
+            ));
+        } else {
+            assembled = shifted
+                .iter()
+                .map(|(j, base)| {
+                    crate::journey::assemble::assemble(
+                        graph,
+                        j,
+                        *base,
+                        origin,
+                        destination,
+                        &cands.origin,
+                        &cands.dest,
+                    )
+                })
+                .collect();
+        }
+    }
+
+    // Walk-only is always considered, even when transit found nothing.
+    if apply_walk_only {
+        if let Some(w) = walk_only_option(
+            walk,
+            weather,
+            effective_prefs,
+            origin,
+            destination,
+            anchor,
+            time_mode,
+            weather_multiplier,
+        )
+        .await
+        {
+            assembled.push(w);
+        }
+    }
+
+    if assembled.is_empty() {
+        if let Some(w) = pending_warning {
+            warnings.push(w);
+        }
+        return Vec::new();
     }
 
     let score_ctx = ScoreContext {
@@ -295,25 +477,21 @@ async fn run_plan_pipeline(
         reliability: if reliability.scores.is_empty() {
             None
         } else {
-            Some(crate::graph::reliability::ReliabilityCache {
-                scores: reliability.scores.clone(),
-                loaded_at: reliability.loaded_at,
-                row_count: reliability.row_count,
-            })
+            Some(reliability)
         },
     };
     crate::score::score(assembled, preset, &score_ctx)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// /plan — 4-tier fallback + banned-route alternatives + dominance filter
+// /plan
 // ────────────────────────────────────────────────────────────────────────────
 pub async fn plan(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<PlanRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    use crate::score::{Preset, TimeMode};
+    use crate::score::TimeMode;
 
     check_internal_token(&state, &headers)?;
 
@@ -328,15 +506,36 @@ pub async fn plan(
         }
     };
 
+    let resp = plan_core(
+        &state,
+        req.user_id,
+        req.filters,
+        req.origin,
+        req.destination,
+        time_mode,
+        anchor,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// plan_core
+// ────────────────────────────────────────────────────────────────────────────
+pub async fn plan_core(
+    state: &AppState,
+    user_id: Option<Uuid>,
+    filters: PlanFilters,
+    origin: LatLon,
+    destination: LatLon,
+    time_mode: crate::score::TimeMode,
+    anchor: DateTime<Utc>,
+) -> Result<PlanResponse, ApiError> {
+    use crate::score::Preset;
+
     let ctx = state
         .ctx_loader
-        .build(
-            req.user_id,
-            req.filters,
-            req.origin,
-            req.destination,
-            Some(anchor),
-        )
+        .build(user_id, filters, origin, destination, Some(anchor))
         .await
         .map_err(ApiError::Internal)?;
 
@@ -369,11 +568,27 @@ pub async fn plan(
     let mut warnings: Vec<String> = Vec::new();
     let hard_cap = prefs.max_walk_m as f64;
 
+    // Prepare candidates ONCE for tier 1 and banned-route
+    let (cands, radius) = prepare_candidates(
+        &graph,
+        &state.walk,
+        &state.weather,
+        prefs,
+        preset,
+        &ctx.origin,
+        &ctx.destination,
+        anchor,
+    )
+    .await;
+
     // ── Tier 1: user's max_walk_m ──
     let scored = run_plan_pipeline(
         &graph,
+        &state.walk,
         &state.weather,
         &reliability,
+        &cands,
+        radius,
         &ctx.origin,
         &ctx.destination,
         anchor,
@@ -390,36 +605,49 @@ pub async fn plan(
     )
     .await;
 
-    let mut final_journeys: Vec<crate::score::ScoredJourney> = scored
+    // Walk-only is exempt from the walk cap and handled separately so the
+    // dominance filter and truncate(3) can't silently remove it.
+    let (walks, transit): (Vec<_>, Vec<_>) = scored
         .into_iter()
-        .filter(|s| s.journey.total_walk_m <= hard_cap)
-        .collect();
+        .filter(|s| is_walk_only(s) || s.journey.total_walk_m <= hard_cap)
+        .partition(|s| is_walk_only(s));
 
-    // ── Layer 9: dominance filter on tier-1 pool ──
-    final_journeys = crate::score::dominance_filter(final_journeys);
+    // ── Layer 9: dominance filter on tier-1 transit pool ──
+    let mut transit = crate::score::dominance_filter(transit);
+
+    {
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        transit.retain(|s| {
+            let chain = route_chain(&s.journey);
+            if chain.is_empty() {
+                return true;
+            }
+            if seen.contains(&chain) {
+                false
+            } else {
+                seen.push(chain);
+                true
+            }
+        });
+        transit.truncate(3);
+    }
 
     // ── Layer 9: banned-route search for genuinely different alternatives ──
-    // Ban only ONE route at a time (the first transit route, then the second
-    // if it's a different route). This lets alternatives share the subway
-    // but use a different feeder bus. Banning all routes leaves no path.
-    //
-    // Banned-route alternatives intentionally bypass the dominance filter:
-    // they're shown even if slower because "different bus" is a real user
-    // choice (more reliable, closer stop, wheelchair accessible).
-    if !final_journeys.is_empty() {
-        let primary_ids = primary_route_ids(&final_journeys[0].journey);
-        let rec_chain = route_chain(&final_journeys[0].journey);
+    if !transit.is_empty() && transit.len() < 3 {
+        let primary_ids = primary_route_ids(&transit[0].journey);
 
         let mut alt_pool: Vec<crate::score::ScoredJourney> = Vec::new();
 
-        // Ban each of the first two transit routes in separate runs
-        for route_id in primary_ids.iter().take(2) {
+        for route_id in primary_ids.iter().take(1) {
             if let Some(route_idx) = graph.route_idx_by_id.get(route_id).copied() {
                 let mut alt_warnings: Vec<String> = Vec::new();
                 let alt_scored = run_plan_pipeline(
                     &graph,
+                    &state.walk,
                     &state.weather,
                     &reliability,
+                    &cands,
+                    radius,
                     &ctx.origin,
                     &ctx.destination,
                     anchor,
@@ -444,11 +672,10 @@ pub async fn plan(
             }
         }
 
-        // Drop alternatives with the same route chain as recommended.
-        // Same chain means "same physical route, different trip" — fake alternative.
-        alt_pool.retain(|alt| route_chain(&alt.journey) != rec_chain);
+        let kept_chains: Vec<Vec<String>> =
+            transit.iter().map(|s| route_chain(&s.journey)).collect();
+        alt_pool.retain(|alt| !kept_chains.contains(&route_chain(&alt.journey)));
 
-        // Dedupe by route chain (keep highest-scoring per unique chain)
         alt_pool.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -465,38 +692,39 @@ pub async fn plan(
             }
         });
 
-        tracing::debug!(
-            primary_routes = primary_ids.len(),
-            alt_candidates = alt_pool.len(),
-            "banned-route search complete"
-        );
-
-        // Append top 2 banned-route alternatives
-        final_journeys.extend(alt_pool.into_iter().take(2));
-
-        // Re-sort the combined pool by score desc so the highest-scoring
-        // journey becomes `recommended`. Without this, a banned-route
-        // alternative that scores better than tier-1 is incorrectly
-        // shown as an alternative instead of the recommended.
-        final_journeys.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let need = 3usize.saturating_sub(transit.len());
+        transit.extend(alt_pool.into_iter().take(need));
     }
 
-    // ── Tier 2: 2× expansion ──
-    if final_journeys.is_empty() {
+    // Merge the walk option back and rank everything by score.
+    let mut final_journeys: Vec<crate::score::ScoredJourney> = transit;
+    final_journeys.extend(walks);
+    final_journeys.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // ── Tier 2: 2× expansion (runs when there is no transit journey) ──
+    if !has_transit(&final_journeys) {
         let tier2_walk = (prefs.max_walk_m * 2).min(5000) as i32;
         if tier2_walk > prefs.max_walk_m {
             let mut p2 = prefs.clone();
             p2.max_walk_m = tier2_walk;
 
+            let (cands2, radius2) = prepare_candidates(
+                &graph, &state.walk, &state.weather, &p2, preset, &ctx.origin, &ctx.destination, anchor,
+            )
+            .await;
+
             let mut w2: Vec<String> = Vec::new();
             let s2 = run_plan_pipeline(
                 &graph,
+                &state.walk,
                 &state.weather,
                 &reliability,
+                &cands2,
+                radius2,
                 &ctx.origin,
                 &ctx.destination,
                 anchor,
@@ -515,7 +743,7 @@ pub async fn plan(
 
             let mut f2: Vec<crate::score::ScoredJourney> = s2
                 .into_iter()
-                .filter(|s| s.journey.total_walk_m <= tier2_walk as f64)
+                .filter(|s| is_walk_only(s) || s.journey.total_walk_m <= tier2_walk as f64)
                 .collect();
             f2.sort_by(|a, b| {
                 b.score
@@ -523,7 +751,7 @@ pub async fn plan(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            if !f2.is_empty() {
+            if has_transit(&f2) {
                 let rec_walk = f2[0].journey.total_walk_m;
                 let min_walk = f2
                     .iter()
@@ -551,17 +779,25 @@ pub async fn plan(
     }
 
     // ── Tier 3: 4× expansion ──
-    if final_journeys.is_empty() {
+    if !has_transit(&final_journeys) {
         let tier3_walk = (prefs.max_walk_m * 4).min(5000) as i32;
         if tier3_walk > prefs.max_walk_m * 2 {
             let mut p3 = prefs.clone();
             p3.max_walk_m = tier3_walk;
 
+            let (cands3, radius3) = prepare_candidates(
+                &graph, &state.walk, &state.weather, &p3, preset, &ctx.origin, &ctx.destination, anchor,
+            )
+            .await;
+
             let mut w3: Vec<String> = Vec::new();
             let s3 = run_plan_pipeline(
                 &graph,
+                &state.walk,
                 &state.weather,
                 &reliability,
+                &cands3,
+                radius3,
                 &ctx.origin,
                 &ctx.destination,
                 anchor,
@@ -580,7 +816,7 @@ pub async fn plan(
 
             let mut f3: Vec<crate::score::ScoredJourney> = s3
                 .into_iter()
-                .filter(|s| s.journey.total_walk_m <= tier3_walk as f64)
+                .filter(|s| is_walk_only(s) || s.journey.total_walk_m <= tier3_walk as f64)
                 .collect();
             f3.sort_by(|a, b| {
                 b.score
@@ -588,7 +824,7 @@ pub async fn plan(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            if !f3.is_empty() {
+            if has_transit(&f3) {
                 let rec_walk = f3[0].journey.total_walk_m;
                 warnings.clear();
                 warnings.push(format!(
@@ -604,7 +840,65 @@ pub async fn plan(
         }
     }
 
-    // ── Tier 4: nearest running service advisory ──
+    // ── Tier 4: no walking cap (anywhere in the GTA) ──
+    if !has_transit(&final_journeys) {
+        const GTA_WALK_CAP_M: i32 = 20_000;
+        let mut p5 = prefs.clone();
+        p5.max_walk_m = GTA_WALK_CAP_M;
+
+        let (cands5, radius5) = prepare_candidates(
+            &graph, &state.walk, &state.weather, &p5, preset, &ctx.origin, &ctx.destination, anchor,
+        )
+        .await;
+
+        let mut w5: Vec<String> = Vec::new();
+        let s5 = run_plan_pipeline(
+            &graph,
+            &state.walk,
+            &state.weather,
+            &reliability,
+            &cands5,
+            radius5,
+            &ctx.origin,
+            &ctx.destination,
+            anchor,
+            time_mode,
+            preset,
+            &p5,
+            ctx.service_day,
+            ctx.hour_bucket,
+            &live,
+            weather_multiplier,
+            false,
+            &[],
+            &mut w5,
+        )
+        .await;
+
+        let mut f5: Vec<crate::score::ScoredJourney> = s5
+            .into_iter()
+            .filter(|s| s.journey.total_walk_m <= GTA_WALK_CAP_M as f64)
+            .collect();
+        f5.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        if has_transit(&f5) {
+            let rec_walk = f5[0].journey.total_walk_m;
+            warnings.clear();
+            warnings.push(format!(
+                "No TTC stop is close to your start or destination, so this route includes {:.1} km of walking.",
+                rec_walk / 1000.0
+            ));
+            final_journeys = crate::score::dominance_filter(f5);
+        } else if final_journeys.is_empty() && warnings.is_empty() {
+            warnings.extend(w5);
+        }
+    }
+
+    // ── Tier 5: nearest running service advisory ──
     if final_journeys.is_empty() {
         warnings.clear();
         let advisory = query_nearest_running_service(
@@ -623,13 +917,22 @@ pub async fn plan(
                 adv.stop_name, adv.route_short_name, adv.dist_m, adv.next_dep_min
             )),
             None => warnings.push(
-                "No transit route available. No running service within 5km of the destination at this hour. \
+                "No transit route available. No running TTC service within 30km of the destination at this hour. \
                  This location may require walking or a different mode of transport.".to_string(),
             ),
         }
     }
 
-    // ── Slice top 3 (full detail for rec, trimmed for alternatives) ──
+    prefer_walk(&mut final_journeys, &mut warnings);
+
+    // ── Attach per-leg reliability and live occupancy before serializing ──
+    let day_type = ctx.service_day.as_str().to_string();
+    for s in final_journeys.iter_mut() {
+        attach_reliability(&mut s.journey, &reliability, &day_type);
+    }
+    attach_occupancy(&state.pg, &mut final_journeys).await;
+
+    // ── Slice top 3 ──
     let (recommended, alternatives) = if final_journeys.is_empty() {
         (None, vec![])
     } else {
@@ -639,7 +942,7 @@ pub async fn plan(
         (first, rest)
     };
 
-    Ok(Json(PlanResponse {
+    Ok(PlanResponse {
         recommended,
         alternatives,
         meta: PlanMeta {
@@ -649,11 +952,11 @@ pub async fn plan(
             gates_applied: gates_applied(&preset),
             warnings,
         },
-    }))
+    })
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Nearest running service advisory (tier 4)
+// Nearest running service advisory
 // ────────────────────────────────────────────────────────────────────────────
 #[derive(Debug)]
 struct Advisory {
@@ -681,8 +984,8 @@ async fn query_nearest_running_service(
                     sin(radians($1::float8)) * sin(radians(s.stop_lat))
                 ))::float8 AS dist_m
             FROM ref.stop_points s
-            WHERE s.stop_lat BETWEEN $1::float8 - 0.05 AND $1::float8 + 0.05
-              AND s.stop_lon BETWEEN $2::float8 - 0.07 AND $2::float8 + 0.07
+            WHERE s.stop_lat BETWEEN $1::float8 - 0.25 AND $1::float8 + 0.25
+              AND s.stop_lon BETWEEN $2::float8 - 0.35 AND $2::float8 + 0.35
         ),
         route_next AS (
             SELECT
@@ -712,7 +1015,7 @@ async fn query_nearest_running_service(
             GREATEST(1, EXTRACT(EPOCH FROM (r.next_at - $3::timestamptz))::int / 60) AS next_dep_min
         FROM candidate c
         JOIN ranked r ON r.stop_id = c.stop_id AND r.rn = 1
-        WHERE c.dist_m < 5000
+        WHERE c.dist_m < 30000
         ORDER BY c.dist_m
         LIMIT 1
         "#,
@@ -749,7 +1052,6 @@ fn gates_applied(preset: &crate::score::Preset) -> Vec<String> {
     v
 }
 
-/// Full-detail JSON for recommended journey.
 fn scored_to_json(s: crate::score::ScoredJourney) -> serde_json::Value {
     serde_json::json!({
         "journey": s.journey,
@@ -759,7 +1061,6 @@ fn scored_to_json(s: crate::score::ScoredJourney) -> serde_json::Value {
     })
 }
 
-/// Compact JSON for alternatives — strips intermediate stops and walk breakdowns.
 fn scored_to_json_compact(mut s: crate::score::ScoredJourney) -> serde_json::Value {
     use crate::journey::types::ResponseLeg;
     for leg in &mut s.journey.legs {
@@ -784,6 +1085,7 @@ fn make_walk_only_journey(
     walk_m: f64,
     walk_s: u32,
     breakdown: crate::walk::types::WalkBreakdown,
+    shape: Option<Vec<[f64; 2]>>,
 ) -> crate::journey::types::JourneyResponse {
     use crate::journey::types::*;
     let arrive_at = depart_at + chrono::Duration::seconds(walk_s as i64);
@@ -811,8 +1113,7 @@ fn make_walk_only_journey(
         distance_m_straight: straight,
         detour_factor: detour,
         breakdown: Some(breakdown),
-        // Walk-only journeys have no OSM path — straight line is the route.
-        shape: None,
+        shape: shape.clone(),
         flags: None,
         unreliable_pct: None,
     };
@@ -829,8 +1130,7 @@ fn make_walk_only_journey(
         num_transfers: 0,
         real_transfers: 0,
         waypoint_arrivals: vec![],
-        // No shape data — frontend draws the straight line.
-        geometry: vec![],
+        geometry: shape.unwrap_or_default(),
     }
 }
 
@@ -843,6 +1143,65 @@ fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let a = (dphi / 2.0).sin().powi(2)
         + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
     2.0 * R * a.sqrt().asin()
+}
+
+fn is_dark_at(t: DateTime<Utc>) -> bool {
+    let l = t.with_timezone(&chrono_tz::America::Toronto);
+    let h = l.hour() as f64 + l.minute() as f64 / 60.0;
+    let (rise, set) = match l.month() {
+        1 => (7.7, 17.1), 2 => (7.2, 17.8), 3 => (7.0, 19.2),
+        4 => (6.3, 19.9), 5 => (5.7, 20.5), 6 => (5.4, 21.0),
+        7 => (5.7, 20.9), 8 => (6.2, 20.3), 9 => (6.8, 19.4),
+        10 => (7.4, 18.2), 11 => (7.0, 16.9), _ => (7.5, 16.7),
+    };
+    h < rise || h > set
+}
+
+/// WalkEnv for graph routing. Darkness only matters when ROUTE_DARK_PENALTY is on.
+fn route_env(weather_multiplier: f64, t: DateTime<Utc>) -> crate::graph::walk::WalkEnv {
+    crate::graph::walk::WalkEnv {
+        weather_multiplier,
+        is_dark: ROUTE_DARK_PENALTY && is_dark_at(t),
+    }
+}
+
+fn is_walk_only(s: &crate::score::ScoredJourney) -> bool {
+    use crate::journey::types::ResponseLeg;
+    s.journey.legs.len() == 1 && matches!(s.journey.legs[0], ResponseLeg::Walk(_))
+}
+
+fn has_transit(v: &[crate::score::ScoredJourney]) -> bool {
+    v.iter().any(|s| !is_walk_only(s))
+}
+
+/// Puts the walk first when it takes 10 minutes or less, or when it is about
+/// as fast as the best transit option (transit time already includes waiting).
+fn prefer_walk(journeys: &mut Vec<crate::score::ScoredJourney>, warnings: &mut Vec<String>) {
+    let Some(wi) = journeys.iter().position(|s| is_walk_only(s)) else { return };
+    let best_transit = journeys
+        .iter()
+        .filter(|s| !is_walk_only(s))
+        .map(|s| s.journey.total_seconds)
+        .min();
+    let walk_s = journeys[wi].journey.total_seconds;
+
+    let prefer = walk_s <= 10 * 60
+        || best_transit.map_or(false, |t| walk_s <= 20 * 60 && walk_s <= t + 120);
+    if !prefer {
+        return;
+    }
+
+    if wi != 0 {
+        let w = journeys.remove(wi);
+        journeys.insert(0, w);
+    }
+    if let Some(t) = best_transit {
+        warnings.push(format!(
+            "Walking takes about {} min, versus {} min by transit including waiting. Walking is faster or about the same.",
+            (walk_s + 30) / 60,
+            (t + 30) / 60
+        ));
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1008,6 +1367,47 @@ pub async fn walk(
     })))
 }
 
+/// Debug: raw OSM walk between two points, for comparing with the Python
+/// router's /route. Returns coordinates as [lon, lat] like Python does.
+#[derive(Deserialize)]
+pub struct WalkRouteQuery {
+    pub from_lat: f64,
+    pub from_lon: f64,
+    pub to_lat: f64,
+    pub to_lon: f64,
+    #[serde(default)]
+    pub dark: bool,
+}
+
+pub async fn walk_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WalkRouteQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_internal_token(&state, &headers)?;
+    let env = crate::graph::walk::WalkEnv {
+        weather_multiplier: 1.0,
+        is_dark: q.dark,
+    };
+    let t0 = std::time::Instant::now();
+    let r = state
+        .walk
+        .walk_between((q.from_lat, q.from_lon), (q.to_lat, q.to_lon), env);
+    let us = t0.elapsed().as_micros() as u64;
+    Ok(Json(match r {
+        None => serde_json::json!({ "found": false, "us": us }),
+        Some(r) => serde_json::json!({
+            "found": true,
+            "us": us,
+            "distance_m": r.distance_m,
+            "minutes": r.minutes,
+            "unreliable_m": r.unreliable_m,
+            "points": r.geometry.len(),
+            "coordinates": r.geometry.iter().map(|p| [p[1], p[0]]).collect::<Vec<_>>(),
+        }),
+    }))
+}
+
 #[derive(Deserialize)]
 pub struct GatesQuery {
     pub lat: f64,
@@ -1149,8 +1549,9 @@ pub struct RaptorQuery {
     pub raw: bool,
 }
 
-async fn build_candidates(
+pub async fn build_candidates(
     graph: &crate::graph::Graph,
+    walk: &crate::graph::walk::WalkGraph,
     weather: &crate::graph::weather::WeatherCache,
     prefs: &crate::context::loader::UserPrefs,
     lat: f64,
@@ -1174,20 +1575,53 @@ async fn build_candidates(
 
     let (candidates, _) = accessibility::apply(candidates, graph, prefs);
 
+    // ── 1. Dynamic WalkEnv ──
+    let weather_hour = crate::graph::weather::at(weather, lat, lon, depart_at).await;
+    let weather_multiplier = weather_hour
+        .map(|w| w.condition.walk_penalty(w.severity) as f64)
+        .unwrap_or(1.0);
+    let env = route_env(weather_multiplier, depart_at);
+
+    // ── 2. Real OSM distances + geometry ──
+    let ids: Vec<u32> = candidates
+        .iter()
+        .map(|c| c.stop_idx)
+        .take(MAX_REAL_ROUTES)
+        .collect();
+    let acc = tokio::task::block_in_place(|| walk.access_routes(lat, lon, &ids, env));
+    let by_stop: std::collections::HashMap<u32, crate::graph::walk::Access2> =
+        acc.into_iter().map(|a| (a.stop_idx, a)).collect();
+
+    // ── 3. Modular walk pipeline (speed, weather, correction, ...) ──
     let mut with_walk = Vec::with_capacity(candidates.len());
     for mut c in candidates {
         let stop = &graph.stops[c.stop_idx as usize];
+
+        // base_distance multiplies raw by detour_factor, so divide it out
+        // here and walk_m ends up equal to the real OSM distance.
+        let (raw_m, geom) = match by_stop.get(&c.stop_idx) {
+            Some(a) => (
+                a.distance_m / prefs.detour_factor.max(1.0),
+                Some(a.geometry.clone()),
+            ),
+            None => (c.raw_distance_m, None),
+        };
+
         let ctx = crate::walk::types::WalkContext {
             from_lat: lat,
             from_lon: lon,
             to_lat: stop.lat,
             to_lon: stop.lon,
-            raw_distance_m: c.raw_distance_m,
+            raw_distance_m: raw_m,
             depart_at,
             user: prefs,
             weather,
         };
-        c.walk_estimate = Some(crate::walk::pipeline::estimate(&ctx).await);
+
+        let mut est = crate::walk::pipeline::estimate(&ctx).await;
+        est.shape = geom;
+
+        c.walk_estimate = Some(est);
         c.gates_passed.push("walk");
         with_walk.push(c);
     }
@@ -1226,6 +1660,7 @@ pub async fn raptor(
 
     let origin_candidates = build_candidates(
         &graph,
+        &state.walk,
         &state.weather,
         &prefs,
         q.origin_lat,
@@ -1237,6 +1672,7 @@ pub async fn raptor(
 
     let dest_candidates = build_candidates(
         &graph,
+        &state.walk,
         &state.weather,
         &prefs,
         q.dest_lat,

@@ -90,14 +90,6 @@ async function writeVehicleLatest(client: PoolClient, rows: ParsedVehicle[]) {
   );
 }
 
-/**
- * Derives trip progress for the vehicle_latest rows upserted this cycle.
- * Runs in the same transaction, so now() equals the received_at just written.
- * Every row is rewritten each cycle (including 'unknown'), so a bus that
- * switches trips never keeps stale progress values.
- *
- * stops_remaining = stops AFTER the current ordinal (max_ordinal - current_ordinal).
- */
 async function writeVehicleProgress(client: PoolClient) {
   await client.query(
     `
@@ -288,6 +280,7 @@ async function writeStopEta(client: PoolClient, trips: ParsedTrip[]) {
   const flat: Array<{
     trip_id: string;
     service_date: string;
+    ordinal: number; // <-- ADDED
     stop_sequence: number;
     stop_id: string;
     predicted_at: Date;
@@ -343,6 +336,7 @@ async function writeStopEta(client: PoolClient, trips: ParsedTrip[]) {
         flat.push({
           trip_id: t.trip_id,
           service_date,
+          ordinal: ours.ordinal, // <-- ADDED
           stop_sequence: ours.stop_sequence,
           stop_id: ours.stop_id,
           predicted_at: timeOf(u)!,
@@ -371,6 +365,7 @@ async function writeStopEta(client: PoolClient, trips: ParsedTrip[]) {
       flat.push({
         trip_id: t.trip_id,
         service_date,
+        ordinal: ours.ordinal, // <-- ADDED
         stop_sequence: ours.stop_sequence,
         stop_id: ours.stop_id,
         predicted_at: timeOf(u)!,
@@ -397,26 +392,38 @@ async function writeStopEta(client: PoolClient, trips: ParsedTrip[]) {
     `
     INSERT INTO rt.stop_eta (
       trip_id, service_date, stop_sequence, stop_id,
-      predicted_at, is_skipped, received_at
+      scheduled_at, predicted_at, delay_s, is_skipped, received_at
     )
     SELECT
       t.trip_id, t.service_date::date, t.stop_sequence, t.stop_id,
-      t.predicted_at, t.is_skipped, now()
+      d.departs_at AS scheduled_at,
+      t.predicted_at,
+      EXTRACT(EPOCH FROM (t.predicted_at - d.departs_at))::int AS delay_s,
+      t.is_skipped, now()
     FROM UNNEST(
-      $1::text[], $2::text[], $3::integer[], $4::text[],
-      $5::timestamptz[], $6::boolean[]
-    ) AS t(trip_id, service_date, stop_sequence, stop_id, predicted_at, is_skipped)
+      $1::text[], $2::text[], $3::integer[], $4::text[], $5::integer[],
+      $6::timestamptz[], $7::boolean[]
+    ) AS t(trip_id, service_date, ordinal, stop_id, stop_sequence, predicted_at, is_skipped)
+      LEFT JOIN ref.departures d
+        ON d.trip_id = t.trip_id
+      AND d.service_date = t.service_date::date
+      AND d.ordinal = t.ordinal
+      AND d.departs_at BETWEEN t.predicted_at - interval '24 hours' 
+                            AND t.predicted_at + interval '24 hours'
     ON CONFLICT (trip_id, service_date, stop_sequence) DO UPDATE SET
       stop_id      = EXCLUDED.stop_id,
+      scheduled_at = EXCLUDED.scheduled_at,
       predicted_at = EXCLUDED.predicted_at,
+      delay_s      = EXCLUDED.delay_s,
       is_skipped   = EXCLUDED.is_skipped,
       received_at  = now()
   `,
     [
       flat.map((r) => r.trip_id),
       flat.map((r) => r.service_date),
-      flat.map((r) => r.stop_sequence),
+      flat.map((r) => r.ordinal),
       flat.map((r) => r.stop_id),
+      flat.map((r) => r.stop_sequence),
       flat.map((r) => r.predicted_at),
       flat.map((r) => r.is_skipped),
     ],

@@ -8,10 +8,12 @@ mod raptor;
 mod walk;
 pub mod journey;
 pub mod score;
+mod grpc;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::routing::{get, post};
@@ -40,6 +42,18 @@ pub struct AppState {
     pub live: Arc<RwLock<LiveDelays>>,
     /// Layer 8 — reliability scores from `stats.route_reliability`.
     pub reliability: Arc<RwLock<ReliabilityCache>>,
+    /// Layer 2 — OSM walking graph for real pedestrian routing.
+    pub walk: Arc<crate::graph::walk::WalkGraph>,
+}
+
+/// Hash of the ordered stop IDs. WalkGraph snaps stops by index once at
+/// startup, so any change in stop order or membership makes it stale.
+fn stops_signature(stops: &[crate::graph::types::Stop]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for s in stops {
+        s.stop_id.hash(&mut h);
+    }
+    h.finish()
 }
 
 #[tokio::main]
@@ -50,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("ttc_router=debug")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("ttc_router=info")),
         )
         .init();
 
@@ -81,6 +95,46 @@ async fn main() -> anyhow::Result<()> {
         horizon_days = graph.horizon_days,
         "graph loaded"
     );
+
+    // Signature of the stop list the walk graph is built against.
+    // Must be computed before `graph` is moved into the RwLock below.
+    let stops_sig = stops_signature(&graph.stops);
+
+    // ──────────────────────────────────────────────────────────────
+    // Layer 1c — OSM Walk Graph (synchronous, fatal if missing)
+    // ──────────────────────────────────────────────────────────────
+    let stops_coords: Vec<(f64, f64)> = graph.stops.iter().map(|s| (s.lat, s.lon)).collect();
+    let walkgraph_dir =
+        std::env::var("WALKGRAPH_DIR").unwrap_or_else(|_| "/data/walkgraph".to_string());
+
+    info!(dir = %walkgraph_dir, "loading OSM walk graph");
+    let t_walk = Instant::now();
+    let walk_graph = Arc::new(crate::graph::walk::WalkGraph::load(
+        &walkgraph_dir,
+        &stops_coords,
+    ));
+    info!(ms = t_walk.elapsed().as_millis() as u64, "OSM walk graph loaded");
+
+    // Warm the per-thread search buffers so the first request doesn't pay
+    // for allocation. Runs on every rayon worker thread.
+    {
+        let w = walk_graph.clone();
+        let t0 = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
+            (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
+                let _ = w.access_routes(
+                    43.7,
+                    -79.4,
+                    &[0, 1, 2, 3],
+                    crate::graph::walk::WalkEnv::default(),
+                );
+            });
+        })
+        .await
+        .ok();
+        info!(ms = t0.elapsed().as_millis() as u64, "walk graph warmed");
+    }
 
     // ──────────────────────────────────────────────────────────────
     // Layer 1d — weather (synchronous, non-fatal)
@@ -127,6 +181,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // ──────────────────────────────────────────────────────────────
+    // Build AppState
+    // ──────────────────────────────────────────────────────────────
     let state = AppState {
         pg,
         redis,
@@ -138,7 +195,18 @@ async fn main() -> anyhow::Result<()> {
         weather: weather_cache.clone(),
         live: live_cache.clone(),
         reliability: reliability_cache.clone(),
+        walk: walk_graph.clone(),
     };
+
+    // ──────────────────────────────────────────────────────────────
+    // Start gRPC server for the Node.js API Gateway
+    // ──────────────────────────────────────────────────────────────
+    let grpc_state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = grpc::start_grpc_server(grpc_state).await {
+            tracing::error!("gRPC server failed: {}", e);
+        }
+    });
 
     // Print the DB snapshot once at startup (Layer 0 verification aid)
     http::debug::print_snapshot(&state).await;
@@ -157,6 +225,12 @@ async fn main() -> anyhow::Result<()> {
                 info!("graph refresh starting");
                 match load(&pg_clone, LoadOptions::default()).await {
                     Ok(new_graph) => {
+                        if stops_signature(&new_graph.stops) != stops_sig {
+                            tracing::error!(
+                                new_stops = new_graph.stops.len(),
+                                "stop list changed: walk graph anchors are stale, restart the router"
+                            );
+                        }
                         let duration_ms = new_graph.load_duration_ms;
                         let departures = new_graph.departures_flat.len();
                         *graph_lock_clone.write().await = new_graph;

@@ -21,8 +21,21 @@ uuid = { version = "1", features = ["serde", "v4"] }
 dotenvy = "0.15"
 chrono-tz = "0.9"
 futures = "0.3"
+tonic = "0.11"
+prost = "0.12"
+tokio-stream = "0.1"
+rayon = "1"
+rustc-hash = "2"
+rstar = "0.12"
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+
+
+
+[build-dependencies]
+tonic-build = "0.11"

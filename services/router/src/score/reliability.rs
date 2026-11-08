@@ -7,27 +7,29 @@
 use crate::graph::reliability::ReliabilityCache;
 use crate::journey::types::{JourneyResponse, ResponseLeg};
 
-fn lookup(cache: &ReliabilityCache, route_id: &str, day_type: &str, hour: u8) -> Option<f32> {
-    // 1. Exact match
-    if let Some(&s) = cache.scores.get(&(route_id.to_string(), day_type.to_string(), hour)) {
+pub fn lookup(cache: &ReliabilityCache, route_id: &str, day_type: &str, hour: u8) -> Option<f32> {
+    let mut key = (route_id.to_string(), day_type.to_string(), hour);
+
+    if let Some(&s) = cache.scores.get(&key) {
         return Some(s);
     }
-    // 2. ±1 hour
     for delta in [1u8, 2u8] {
         if hour >= delta {
-            if let Some(&s) = cache.scores.get(&(route_id.to_string(), day_type.to_string(), hour - delta)) {
+            key.2 = hour - delta;
+            if let Some(&s) = cache.scores.get(&key) {
                 return Some(s);
             }
         }
         if hour + delta <= 23 {
-            if let Some(&s) = cache.scores.get(&(route_id.to_string(), day_type.to_string(), hour + delta)) {
+            key.2 = hour + delta;
+            if let Some(&s) = cache.scores.get(&key) {
                 return Some(s);
             }
         }
     }
-    // 3. Any hour for this (route, day) — fallback to whatever is there
     for h in 0u8..24 {
-        if let Some(&s) = cache.scores.get(&(route_id.to_string(), day_type.to_string(), h)) {
+        key.2 = h;
+        if let Some(&s) = cache.scores.get(&key) {
             return Some(s);
         }
     }

@@ -1,5 +1,36 @@
 """
-Walking router for Toronto / the GTA (v29)
+Walking router for Toronto / the GTA (v31)
+
+What changed in v31 (skywalk / PATH / indoor corridor fix):
+* New edge kind K_SKYWALK. Ways that are sheltered (highway=corridor, covered=yes,
+  indoor=*, tunnel=building_passage, or named skywalk/skybridge/pedway) are NOT
+  tiered by distance-to-road any more. They are forced to T_SIDEWALK, so they are
+  never "unreliable", never trail-penalised, and the lambda sweep can't punish them.
+* Skywalks are elevated / indoor, so they must not be joined to street-level lines
+  just because their 2-D geometry crosses them: node_crossings() ignores pairs where
+  exactly one side is sheltered (K_SKYWALK / K_STATION).
+* Skywalks no longer delete the virtual sidewalks beneath them (trim_overlap).
+* Skywalk loose ends are linked to the network without the "link crosses a building"
+  rejection (their ends are INSIDE buildings by definition) and those links are
+  treated as reliable.
+* Skywalks are not click/snap targets (a street-level point under a skywalk must not
+  snap onto it) but they ARE routable once the graph is connected.
+* The kind array is exported unchanged, so the Rust router detects sheltered edges
+  from kind in (K_STATION, K_SKYWALK).
+
+What changed in v30:
+* GTFS station internals: pathways.txt + levels.txt are parsed.
+  Platforms (location_type=0) and entrances (location_type=2) are added as
+  graph nodes and every pathway is a weighted K_STATION edge.
+  Entrances are the ONLY bridge between a station's internal graph and the OSM
+  walk graph, so a bus bay can no longer route directly to a bound — it must
+  go bay -> pathway -> entrance -> OSM. Isolated platforms get a synthetic
+  pathway to the nearest entrance so they remain routable.
+* The same code path already supports subway interiors once they exist in
+  pathways.txt — nothing extra to add later.
+* Cache key now also depends on the mtime of stops.txt / pathways.txt /
+  levels.txt, so editing station data invalidates the built graph.
+
 What changed in v29:
 * Precompute logic reads `transfer_points.csv`.
 * Filtered out virtual sidewalk creation for major roads (primary, secondary, trunk).
@@ -28,13 +59,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from pyproj import CRS, Transformer
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 PBF = os.environ.get("PBF", "toronto-extract.osm.pbf")
 STOPS_FILE = "stops.txt"
 DEBUG_PATHS_FILE = "debug_paths.cache.pkl"
 TRANSFERS_FILE = "transfers.jsonl"
 TRANSFER_STOPS_FILE = "transfer_points.csv"
-BUILD_VERSION = 29
+
+# ── v30 ── GTFS station internals ──────────────────────────────────────────────
+PATHWAYS_FILE = "pathways.txt"
+LEVELS_FILE = "levels.txt"
+GTFS_DIR = os.environ.get("GTFS_DIR", ".")
+
+# location_type values from GTFS
+LOC_STOP, LOC_STATION, LOC_ENTRANCE, LOC_GENERIC, LOC_BOARDING = "0", "1", "2", "3", "4"
+
+BUILD_VERSION = 31
+
 
 def _build_signature():
     try:
@@ -44,9 +86,21 @@ def _build_signature():
     except Exception:
         return "nosig"
 
+
 BUILD_SIG = _build_signature()
-CACHE_DIR = os.environ.get("CACHE_DIR", os.path.dirname(PBF) or ".")
+CACHE_DIR = os.environ.get("CACHE_DIR") or os.path.dirname(os.path.abspath(PBF))
+os.makedirs(CACHE_DIR, exist_ok=True)
 CACHE = os.path.join(CACHE_DIR, f"{os.path.basename(PBF)}.v{BUILD_VERSION}.{BUILD_SIG}.cache.pkl")
+
+
+def _gtfs_stamps():
+    """Tuple of mtimes for GTFS files we depend on for the graph build."""
+    out = []
+    for f in (STOPS_FILE, PATHWAYS_FILE, LEVELS_FILE):
+        p = os.path.join(GTFS_DIR, f)
+        out.append(os.path.getmtime(p) if os.path.exists(p) else 0.0)
+    return tuple(out)
+
 
 # ── geometry tuning (metres) ─────────────────────────────────────────────────────────
 ROAD_SIMPLIFY = 2.0
@@ -149,6 +203,12 @@ CROSS_ATTACH_M = 10.0
 SHOULDER_MULT = 1.15
 SHOULDER_SAFE_HIGHWAYS = {"residential", "living_street", "unclassified", "road"}
 
+# ── v31 ── sheltered ways (skywalk / PATH / indoor corridors)
+SHELTER_HW = ["corridor", "footway", "pedestrian", "path"]
+SHELTER_INDOOR_VALUES = ["yes", "corridor", "room", "area"]
+SHELTER_NAME_RE = r"sky\s?walk|sky\s?bridge|pedway"
+SHELTER_ELEVATED_MIN_LAYER = 1   # footway bridge with layer>=1 counts as an elevated connection
+
 _TURN_FREE = math.radians(TURN_FREE_DEG)
 _TURN_FULL = math.radians(TURN_FULL_DEG)
 _TURN_COUNT = math.radians(TURN_COUNT_DEG)
@@ -170,13 +230,20 @@ EXCLUDED = {
     "primary_link", "secondary_link", "tertiary_link", "trunk_link",
 }
 
-K_REAL, K_VIRTUAL, K_SERVICE, K_CROSS, K_LINK, K_CUT = 0, 1, 2, 3, 4, 5
-SNAPPABLE = (K_REAL, K_VIRTUAL, K_SERVICE)
+# ── v30 ── K_STATION added; v31 ── K_SKYWALK added
+K_REAL, K_VIRTUAL, K_SERVICE, K_CROSS, K_LINK, K_CUT, K_STATION, K_SKYWALK = 0, 1, 2, 3, 4, 5, 6, 7
+# kinds the graph builder may attach loose ends / island links to
+SNAPPABLE = (K_REAL, K_VIRTUAL, K_SERVICE, K_STATION, K_SKYWALK)
+# kinds a user click / stop may snap onto at query time (skywalks are elevated:
+# a street-level point must never snap onto one)
+SNAP_QUERY_KINDS = (K_REAL, K_VIRTUAL, K_SERVICE, K_STATION)
+SHELTERED_KINDS = (K_STATION, K_SKYWALK)
 
 EMPTY = shapely.from_wkt("LINESTRING EMPTY")
 
 stops_geojson = {"type": "FeatureCollection", "features": []}
 debug_paths_geojson = {"type": "FeatureCollection", "features": []}
+
 
 def load_stops():
     global stops_geojson
@@ -196,15 +263,276 @@ def load_stops():
         stops_geojson = {"type": "FeatureCollection", "features": features}
     except Exception: pass
 
+
 def load_debug_paths():
     global debug_paths_geojson
     if os.path.exists(DEBUG_PATHS_FILE):
         with open(DEBUG_PATHS_FILE, "rb") as f: debug_paths_geojson = pickle.load(f)
 
+
+# ── v30 ── GTFS station helpers ────────────────────────────────────────────────
+def _f(v):
+    if v is None or v == "": return None
+    try: return float(v)
+    except (ValueError, TypeError): return None
+
+
+def _i(v):
+    if v is None or v == "": return None
+    try: return int(v)
+    except (ValueError, TypeError): return None
+
+
+def pathway_seconds(rec):
+    """Estimated traversal time for one pathway edge, in seconds."""
+    if rec.get("traversal_time"):
+        return float(rec["traversal_time"])
+    mode = str(rec.get("pathway_mode", "1"))
+    length = rec.get("length")
+    stairs = rec.get("stair_count")
+    if mode == "1":                             # walkway
+        return (float(length) if length else 10.0) / WALK_SPEED_MPS
+    if mode == "2":                             # stairs
+        return 10.0 + (int(stairs) if stairs else 20) * 0.5
+    if mode == "3":                             # moving sidewalk
+        return (float(length) if length else 30.0) / (WALK_SPEED_MPS * 1.5)
+    if mode == "4":                             # escalator
+        return 5.0 + (float(length) if length else 15.0) / (WALK_SPEED_MPS * 1.2)
+    if mode == "5":                             # elevator
+        return 30.0
+    if mode in ("6", "7"):                      # fare gate / exit gate
+        return 3.0
+    return (float(length) if length else 10.0) / WALK_SPEED_MPS
+
+
+def load_gtfs_station_data(gtfs_dir=GTFS_DIR):
+    """Parse stops.txt, pathways.txt, levels.txt into a station index.
+
+    Returns dict with keys: stops, children, pathways, levels.
+    Returns None if stops.txt is missing.
+    """
+    sp = os.path.join(gtfs_dir, STOPS_FILE)
+    if not os.path.exists(sp):
+        return None
+
+    stops_df = pd.read_csv(sp, dtype=str, keep_default_na=False)
+    stops = {}
+    for _, row in stops_df.iterrows():
+        sid = row["stop_id"]
+        try:
+            lat, lon = float(row["stop_lat"]), float(row["stop_lon"])
+        except (ValueError, KeyError):
+            lat, lon = None, None
+        stops[sid] = {
+            "id": sid,
+            "name": row.get("stop_name", ""),
+            "lat": lat, "lon": lon,
+            "location_type": row.get("location_type") or LOC_STOP,
+            "parent": row.get("parent_station") or "",
+            "level_id": row.get("level_id") or "",
+        }
+
+    children = defaultdict(list)
+    for sid, info in stops.items():
+        if info["parent"]:
+            children[info["parent"]].append(sid)
+
+    pathways = defaultdict(list)
+    pp = os.path.join(gtfs_dir, PATHWAYS_FILE)
+    if os.path.exists(pp):
+        pw = pd.read_csv(pp, dtype=str, keep_default_na=False)
+        for _, row in pw.iterrows():
+            try:
+                is_bi = (row.get("is_bidirectional") or "1") == "1"
+                rec = {
+                    "from": row["from_stop_id"], "to": row["to_stop_id"],
+                    "pathway_mode": row.get("pathway_mode", "1") or "1",
+                    "length": _f(row.get("length")),
+                    "traversal_time": _f(row.get("traversal_time")),
+                    "stair_count": _i(row.get("stair_count")),
+                }
+            except (ValueError, KeyError):
+                continue
+            pathways[rec["from"]].append(rec)
+            if is_bi:
+                pathways[rec["to"]].append({**rec, "from": rec["to"], "to": rec["from"]})
+
+    levels = {}
+    lp = os.path.join(gtfs_dir, LEVELS_FILE)
+    if os.path.exists(lp):
+        lv = pd.read_csv(lp, dtype=str, keep_default_na=False)
+        for _, row in lv.iterrows():
+            levels[row["level_id"]] = {
+                "index": _f(row.get("level_index")) or 0.0,
+                "name": row.get("level_name", ""),
+            }
+
+    return {"stops": stops, "children": dict(children),
+            "pathways": dict(pathways), "levels": levels}
+
+
+def snap_entrances(L, entrance_pts, maxd):
+    """Snap entrance points to the OSM walk graph (K_REAL / K_VIRTUAL / K_SERVICE),
+    splitting target lines so the connection is a real node. This is the ONLY
+    bridge between the station subgraph and the walk graph."""
+    sn = np.flatnonzero(np.isin(L.kind, (K_REAL, K_VIRTUAL, K_SERVICE)))
+    if len(entrance_pts) == 0 or len(sn) == 0:
+        return 0
+    tree = shapely.STRtree(L.g[sn])
+    pp = shapely.points(entrance_pts)
+    qi, ti = tree.query(pp, predicate="dwithin", distance=maxd)
+    if len(qi) == 0:
+        return 0
+    tl = sn[ti]
+    d = np.asarray(shapely.distance(pp[qi], L.g[tl]), dtype=float)
+    pick = argmin_by(qi, d)
+    qi, tl, d = qi[pick], tl[pick], d[pick]
+
+    along = np.asarray(shapely.line_locate_point(L.g[tl], pp[qi]), dtype=float)
+    length = np.asarray(shapely.length(L.g[tl]), dtype=float)
+    sa, sb = endpoints(L.g[tl])
+    vtol = np.minimum(VERTEX_SNAP_M, 0.5 * length)
+    to_start = along <= vtol
+    to_end = ((length - along) <= vtol) & ~to_start
+    near = shapely.get_coordinates(shapely.line_interpolate_point(L.g[tl], along))
+    land = near.copy()
+    land[to_start] = sa[to_start]
+    land[to_end] = sb[to_end]
+
+    reqs, targets = {}, []
+    for r in range(len(qi)):
+        if to_start[r]:
+            targets.append(("xy", sa[r]))
+        elif to_end[r]:
+            targets.append(("xy", sb[r]))
+        else:
+            reqs.setdefault(int(tl[r]), []).append((float(along[r]), r))
+            targets.append(("req", r))
+    coord_of = L.split(reqs)
+
+    conn = []
+    for r, q in enumerate(qi):
+        kind, val = targets[r]
+        tgt = val if kind == "xy" else coord_of[val]
+        conn.append(shapely.linestrings([entrance_pts[q], tgt]))
+    if conn:
+        L.add(conn, K_LINK, 1.0, 0.0, tier=T_SIDEWALK)
+    return len(conn)
+
+
+def snap_platforms(L, station_data, platform_ids, platform_pts,
+                   entrance_ids, entrance_pts):
+    """For every platform with zero pathways, add a synthetic pathway to the
+    nearest entrance so the platform is still routable."""
+    if not platform_ids or not entrance_ids:
+        return
+    pw = station_data["pathways"]
+    ep = np.asarray(entrance_pts, dtype=float)
+    tree = cKDTree(ep)
+    added = 0
+    for pid, pxy in zip(platform_ids, platform_pts):
+        if pw.get(pid):
+            continue
+        d, j = tree.query(pxy)
+        if d > 250.0:
+            continue
+        secs = d / WALK_SPEED_MPS + 15.0
+        geom = shapely.linestrings([pxy, ep[j]])
+        L.add([geom], K_STATION, 1.0, max(0.0, secs * WALK_SPEED_MPS - d),
+              tier=T_SIDEWALK)
+        added += 1
+    if added:
+        print(f"  synthetic pathways for isolated platforms: {added:,}")
+
+
+def build_station_subgraph(L, station_data, crs, max_entrance_snap=40.0):
+    """Add GTFS station-internal edges (K_STATION) to L, create synthetic
+    pathways for isolated platforms, and snap entrances to the OSM walk graph.
+    Platforms stay isolated from OSM — they are only reachable via pathways
+    (real or synthetic) which in turn route through entrances."""
+    if station_data is None:
+        print("  (no GTFS station data — skipping station subgraph)")
+        return
+    stops = station_data["stops"]
+    pw = station_data["pathways"]
+    children = station_data["children"]
+
+    fwd = Transformer.from_crs(4326, crs, always_xy=True)
+
+    stop_xy = {}
+    for sid, info in stops.items():
+        if info["lat"] is not None and info["lon"] is not None:
+            x, y = fwd.transform(info["lon"], info["lat"])
+            stop_xy[sid] = (x, y)
+
+    def subtree(station_id, depth=0):
+        if depth > 3:
+            return []
+        out = []
+        for c in children.get(station_id, []):
+            out.append(c)
+            if stops[c]["location_type"] == LOC_STATION:
+                out.extend(subtree(c, depth + 1))
+        return out
+
+    entrance_pts, entrance_ids = [], []
+    platform_pts, platform_ids = [], []
+    n_pathways = 0
+
+    for station_id, info in stops.items():
+        if info["location_type"] != LOC_STATION:
+            continue
+        members = set(subtree(station_id)) | {station_id}
+        if not members:
+            continue
+
+        for sid in members:
+            if sid not in stop_xy:
+                continue
+            x1, y1 = stop_xy[sid]
+            for edge in pw.get(sid, []):
+                tgt = edge["to"]
+                if tgt not in members or tgt not in stop_xy:
+                    continue
+                x2, y2 = stop_xy[tgt]
+                straight = math.hypot(x2 - x1, y2 - y1)
+                if straight > 500.0:
+                    continue
+                secs = pathway_seconds(edge)
+                if not (0.0 < secs < 900.0):
+                    continue
+                equiv = secs * WALK_SPEED_MPS
+                extra = max(0.0, equiv - max(straight, 1.0))
+                geom = shapely.linestrings([[x1, y1], [x2, y2]])
+                L.add([geom], K_STATION, 1.0, extra, tier=T_SIDEWALK)
+                n_pathways += 1
+
+        for sid in members:
+            if sid not in stop_xy:
+                continue
+            lt = stops[sid]["location_type"]
+            if lt == LOC_ENTRANCE:
+                entrance_pts.append(stop_xy[sid]); entrance_ids.append(sid)
+            elif lt == LOC_STOP:
+                platform_pts.append(stop_xy[sid]); platform_ids.append(sid)
+
+    print(f"  station pathways: {n_pathways:,} edges, "
+          f"{len(entrance_pts)} entrances, {len(platform_pts)} platforms")
+
+    snap_platforms(L, station_data, platform_ids, platform_pts,
+                   entrance_ids, entrance_pts)
+
+    if entrance_pts:
+        n = snap_entrances(L, np.asarray(entrance_pts, dtype=float),
+                           max_entrance_snap)
+        print(f"  station entrances snapped to OSM: {n:,}")
+
+
 # ── Geometry & Graph Building Helpers ───────────────────────────────────────────────
 def node_keys(xy):
     q = np.round(np.asarray(xy, dtype=float) * 100).astype(np.int64)
     return q[:, 0] * (1 << 32) + q[:, 1]
+
 
 def endpoints(geoms):
     geoms = np.asarray(geoms, dtype=object)
@@ -215,6 +543,7 @@ def endpoints(geoms):
         a[valid] = shapely.get_coordinates(shapely.get_point(geoms[valid], 0))
         b[valid] = shapely.get_coordinates(shapely.get_point(geoms[valid], -1))
     return a, b
+
 
 def sampled_distance_to_roads(lines, roads):
     lines = np.asarray(lines, dtype=object)
@@ -229,6 +558,7 @@ def sampled_distance_to_roads(lines, roads):
     sample_dist[pairs[0]] = distances
     return np.quantile(sample_dist.reshape(len(fractions), len(lines)), 0.75, axis=0)
 
+
 def clean_lines(arr):
     out = np.empty(len(arr), dtype=object)
     for i, g in enumerate(arr):
@@ -238,11 +568,13 @@ def clean_lines(arr):
         else: out[i] = EMPTY
     return out
 
+
 def argmin_by(key, val):
     o = np.lexsort((val, key))
     k = key[o]
     first = np.r_[True, k[1:] != k[:-1]]
     return o[first]
+
 
 def classify(edges):
     n = len(edges)
@@ -265,6 +597,28 @@ def classify(edges):
     private_soft = private & np.isin(cls, ["service", "ped", "cross"])
     return cls, hw, service, sidewalk, keep, private_soft, footway
 
+
+def shelter_mask(edges, hw):
+    """v31: True for ways that are sheltered / elevated pedestrian connections
+    (skywalk, PATH, indoor corridor, building passage). Full-length array (pre-keep)."""
+    n = len(edges)
+    def col(name):
+        if name in edges.columns:
+            return edges[name].fillna("").astype(str).str.lower().to_numpy()
+        return np.full(n, "", dtype=object)
+    covered, indoor, tunnel, name = col("covered"), col("indoor"), col("tunnel"), col("name")
+    bridge, layer = col("bridge"), col("layer")
+    hw = np.asarray(hw, dtype=object)
+    by_name = pd.Series(name).str.contains(SHELTER_NAME_RE, regex=True, na=False).to_numpy()
+    lay = pd.to_numeric(pd.Series(layer), errors="coerce").fillna(0).to_numpy()
+    # elevated pedestrian connection: footway bridge on layer >= 1 (skywalk, rail-corridor bridge)
+    elevated = (~np.isin(bridge, ["", "no"])) & (lay >= SHELTER_ELEVATED_MIN_LAYER)
+    s = ((hw == "corridor") | (covered == "yes") | np.isin(indoor, SHELTER_INDOOR_VALUES)
+         | (tunnel == "building_passage") | by_name | elevated)
+    s &= np.isin(hw, SHELTER_HW)
+    return s
+
+
 def split_at_junctions(geoms):
     co, gi = shapely.get_coordinates(geoms, return_index=True)
     key = node_keys(co)
@@ -286,6 +640,7 @@ def split_at_junctions(geoms):
     ok = shapely.length(lines) > 0.05
     return lines[ok], way[ok]
 
+
 def junction_table(geoms, hw):
     a, b = endpoints(geoms)
     keys = node_keys(np.vstack([a, b]))
@@ -302,10 +657,12 @@ def junction_table(geoms, hw):
     order = np.argsort(uniq)
     return dict(keys=np.asarray(uniq)[order], deg=deg[order], top1=top1[order], top2=top2[order])
 
+
 def lookup_nodes(table, xy):
     k = node_keys(xy)
     pos = np.clip(np.searchsorted(table["keys"], k), 0, len(table["keys"]) - 1)
     return pos, table["keys"][pos] == k
+
 
 def strand_merge(geoms, hw, sidewalk):
     n = len(geoms)
@@ -378,7 +735,9 @@ def strand_merge(geoms, hw, sidewalk):
         out_sidewalk.append(sidewalk[p])
     return (np.array(out_g, dtype=object), np.array(out_h, dtype=object), np.array(out_sidewalk, dtype=object))
 
+
 def rd(h): return ROAD[h.split("#")[0]]
+
 
 def strand_sidewalks(strands, tags, table):
     n = len(strands)
@@ -426,6 +785,7 @@ def strand_sidewalks(strands, tags, table):
     side_h = np.concatenate([np.concatenate([tags, tags])[valid], np.array(cap_h, dtype=object)])
     return side_g, side_h
 
+
 def trim_overlap(V, H, real):
     if len(V) == 0 or len(real) == 0: return V, H
     qi, ti = shapely.STRtree(real).query(V, predicate="dwithin", distance=OVERLAP_BUF)
@@ -443,6 +803,7 @@ def trim_overlap(V, H, real):
                 out_g.append(part)
                 out_h.append(H[i])
     return np.array(out_g, dtype=object), np.array(out_h, dtype=object)
+
 
 def junction_rays(rg, rhw):
     if len(rg) == 0: return np.array([], dtype=object), np.array([], dtype=object)
@@ -487,6 +848,7 @@ def junction_rays(rg, rhw):
     if not ray_g: return np.array([], dtype=object), np.array([], dtype=object)
     return np.array(ray_g, dtype=object), np.array(ray_h, dtype=object)
 
+
 def prep_buildings(gdf, crs):
     empty = np.array([], dtype=object)
     if gdf is None or len(gdf) == 0: return empty
@@ -507,6 +869,7 @@ def prep_buildings(gdf, crs):
         return geoms.astype(object)
     except Exception: return empty
 
+
 def prep_areas(gdf, crs):
     empty = np.array([], dtype=object)
     if gdf is None or len(gdf) == 0: return empty
@@ -520,6 +883,7 @@ def prep_areas(gdf, crs):
         return geoms[~shapely.is_empty(geoms)].astype(object)
     except Exception: return empty
 
+
 def area_fraction(lines, areas):
     lines = np.asarray(lines, dtype=object)
     out = np.zeros(len(lines), dtype=float)
@@ -530,6 +894,7 @@ def area_fraction(lines, areas):
     inter = np.asarray(shapely.length(shapely.intersection(lines[qi], areas[ti])), dtype=float)
     np.add.at(out, qi, inter)
     return np.clip(out / length, 0.0, 1.0)
+
 
 class Obstacles:
     def __init__(self, buildings, roads):
@@ -565,6 +930,7 @@ class Obstacles:
         qi, _ = self.rt.query(links[idx], predicate="crosses")
         if len(qi): np.add.at(out, idx[qi], 1)
         return out
+
 
 class Lines:
     def __init__(self, geoms, kind, mult, pen):
@@ -648,9 +1014,14 @@ class Lines:
         self.tier = np.concatenate([self.tier[keep], np.array(ntier, dtype=np.int8)])
         return coord_of
 
+
 LINK_STATS = {"building_rejected": 0}
 
-def connect(L, pts, own_line, own_comp, line_comp, maxd, per, obs=None, target_comp=None):
+
+def connect(L, pts, own_line, own_comp, line_comp, maxd, per, obs=None, target_comp=None, free_pts=None):
+    """free_pts (v31): bool per point. True = the point belongs to a sheltered line
+    (skywalk). Its link may cross building footprints (it starts inside one) and the
+    link is treated as reliable."""
     sn = np.flatnonzero(np.isin(L.kind, SNAPPABLE))
     if len(pts) == 0 or len(sn) == 0: return 0
     tree = shapely.STRtree(L.g[sn])
@@ -693,6 +1064,8 @@ def connect(L, pts, own_line, own_comp, line_comp, maxd, per, obs=None, target_c
     else:
         blen = np.zeros(len(cand))
         rhit = np.zeros(len(cand), dtype=int)
+    if free_pts is not None:
+        blen = np.where(free_pts[qi], 0.0, blen)
 
     score = (llen + ROAD_CROSS_LINK_PEN_M * rhit + np.where(L.kind[tl] == K_SERVICE, SERVICE_TARGET_PEN_M, 0.0)
              - np.where(to_start | to_end, VERTEX_BONUS_M, 0.0))
@@ -708,6 +1081,7 @@ def connect(L, pts, own_line, own_comp, line_comp, maxd, per, obs=None, target_c
     along, rhit = along[pick], rhit[pick]
     to_start, to_end = to_start[pick], to_end[pick]
     sa, sb = sa[pick], sb[pick]
+    sky = free_pts[qi] if free_pts is not None else np.zeros(len(qi), dtype=bool)
 
     reqs, targets = {}, []
     for r in range(len(qi)):
@@ -729,12 +1103,14 @@ def connect(L, pts, own_line, own_comp, line_comp, maxd, per, obs=None, target_c
     long_link = link_lengths > SAFE_LINK_MAX_M
     crosses_road = rhit > 0
     far_from_road = obs.road_dist(conn) > ROAD_ADJACENT_M if obs is not None else np.zeros(len(conn), dtype=bool)
-    unreliable = long_link | crosses_road | far_from_road
+    unreliable = (long_link | crosses_road | far_from_road) & ~sky
     link_mult = np.where(unreliable, LONG_LINK_MULT, 1.0)
     link_pen = (np.where(unreliable, LONG_LINK_PENALTY_M, 0.0) + LINK_ROUTE_ROAD_PEN_M * rhit)
     link_tier = np.where(far_from_road, T_TRAIL, np.where(long_link | crosses_road, T_OFFROAD, T_ROADSIDE))
+    link_tier = np.where(sky, T_SIDEWALK, link_tier)
     L.add(conn, K_LINK, link_mult, link_pen, tier=link_tier)
     return len(conn)
+
 
 def attach_points(L, pts, maxd):
     out = np.full((len(pts), 2), np.nan)
@@ -764,6 +1140,7 @@ def attach_points(L, pts, maxd):
         out[q] = val if kind == "xy" else coord_of[val]
     return out
 
+
 def attach_crossings(L, geoms, hws):
     n = len(geoms)
     if n == 0: return None
@@ -780,6 +1157,7 @@ def attach_crossings(L, geoms, hws):
     first = np.sort(first)
     pa, pb, hws = pa[first], pb[first], hws[first]
     return shapely.linestrings(np.stack([pa, pb], axis=1)), hws
+
 
 def zebra_from_rays(L, rays, hws):
     n = len(rays)
@@ -807,11 +1185,17 @@ def zebra_from_rays(L, rays, hws):
     if not ok.any(): return None
     return (shapely.linestrings(np.stack([pa[ok], pb[ok]], axis=1)), np.asarray(hws, dtype=object)[ok])
 
+
 def node_crossings(L):
     tree = shapely.STRtree(L.g)
     qi, ti = tree.query(L.g, predicate="intersects")
     keep = qi < ti
     qi, ti = qi[keep], ti[keep]
+    # v31: sheltered lines (skywalk / station pathways) are elevated or indoor.
+    # Their 2-D geometry crossing a street-level line is NOT a junction.
+    sh = np.isin(L.kind, SHELTERED_KINDS)
+    same_level = sh[qi] == sh[ti]
+    qi, ti = qi[same_level], ti[same_level]
     if len(qi) == 0: return 0
     co, gi = shapely.get_coordinates(shapely.intersection(L.g[qi], L.g[ti]), return_index=True)
     if len(co) == 0: return 0
@@ -826,6 +1210,7 @@ def node_crossings(L):
             rid += 1
     L.split(reqs)
     return len(reqs)
+
 
 def classify_crossings(L, roads, tags):
     vi = np.flatnonzero(L.kind == K_VIRTUAL)
@@ -847,6 +1232,7 @@ def classify_crossings(L, roads, tags):
     L.tier[sel] = np.where(safe[hit], T_SIDEWALK, T_OFFROAD)
     return len(sel)
 
+
 def prune_spurs(L):
     total = 0
     for _ in range(3):
@@ -858,6 +1244,7 @@ def prune_spurs(L):
         total += int(dead.sum())
     return total
 
+
 def noding(L, obs=None):
     a, b, u, v, nn = L.nodes()
     deg = np.bincount(np.r_[u, v], minlength=nn)
@@ -868,8 +1255,9 @@ def noding(L, obs=None):
         ends_line.append(np.flatnonzero(m))
     pts = np.vstack(ends_pts)
     own = np.concatenate(ends_line)
+    free = L.kind[own] == K_SKYWALK
 
-    n1 = connect(L, pts, own, None, None, END_SNAP, "point", obs)
+    n1 = connect(L, pts, own, None, None, END_SNAP, "point", obs, free_pts=free)
     print(f"  loose ends joined: {n1:,}")
 
     for radius in LINK_RADII:
@@ -883,8 +1271,9 @@ def noding(L, obs=None):
             pts = np.vstack([a[ln], b[ln]])
             pcomp = np.concatenate([lab[u][ln], lab[v][ln]])
             line_comp = lab[u]
-            done = connect(L, pts, None, pcomp, line_comp, radius, "comp", obs, target_comp=giant)
-            if done == 0: done = connect(L, pts, None, pcomp, line_comp, radius, "comp", obs)
+            free = np.tile(L.kind[ln] == K_SKYWALK, 2)
+            done = connect(L, pts, None, pcomp, line_comp, radius, "comp", obs, target_comp=giant, free_pts=free)
+            if done == 0: done = connect(L, pts, None, pcomp, line_comp, radius, "comp", obs, free_pts=free)
             print(f"  island links r={radius:.0f}m round {rnd + 1}: {done:,}")
             if done == 0: break
 
@@ -893,6 +1282,7 @@ def noding(L, obs=None):
     print(f"  links rejected for crossing a building: {LINK_STATS['building_rejected']:,}")
     print(f"  islands left unconnected: {left:,}")
     return L
+
 
 def finalize(L, crs):
     a, b, u, v, nn = L.nodes()
@@ -913,26 +1303,31 @@ def finalize(L, crs):
         coords=coords, offsets=offsets, crs=CRS.from_user_input(crs).to_wkt(),
     )
 
+
 def build_network(edges, buildings=None, parking=None):
     t0 = time.time()
     def lap(msg): print(f"[{time.time() - t0:6.1f}s] {msg}")
     crs = edges.estimate_utm_crs() if edges.crs.is_geographic else edges.crs
     m = edges.to_crs(crs)
     cls, hw, service, sidewalk, keep, private, footway = classify(m)
+    shelter = shelter_mask(m, hw)                      # v31
     geoms = m.geometry.to_numpy()[keep]
     cls, hw, service, sidewalk = cls[keep], hw[keep], service[keep], sidewalk[keep]
     private, footway = private[keep], footway[keep]
+    shelter = shelter[keep]
     lap(f"{len(geoms):,} ways kept")
 
     pieces, way = split_at_junctions(geoms)
     pcls, phw, psv, psidewalk = cls[way], hw[way], service[way], sidewalk[way]
     pprivate, pfootway = private[way], footway[way]
+    pshelter = shelter[way]
 
     ped = pcls == "ped"
     real_g = shapely.simplify(pieces[ped], REAL_SIMPLIFY)
     real_hw = phw[ped]
     real_private = pprivate[ped]
     real_footway = pfootway[ped]
+    real_shelter = pshelter[ped]
     cross = pcls == "cross"
     cross_g = shapely.simplify(pieces[cross], REAL_SIMPLIFY)
     sv = pcls == "service"
@@ -969,6 +1364,8 @@ def build_network(edges, buildings=None, parking=None):
     real_tier[np.char.lower(real_footway.astype(str)) == "sidewalk"] = T_SIDEWALK
     real_tier[real_in_lot & (road_dist > SIDEWALK_NEAR_M)] = T_TRAIL
     real_tier[real_private] = T_TRAIL
+    # v31: sheltered ways are always reliable, regardless of distance-to-road / lots / access tags
+    real_tier[real_shelter] = T_SIDEWALK
     real_safe = real_tier <= RELIABLE_MAX_TIER
     near_road = near_road | (real_tier == T_SIDEWALK)
 
@@ -979,25 +1376,27 @@ def build_network(edges, buildings=None, parking=None):
     real_mult[real_hw == "track"] = OFFROAD_PATH_MULT * 1.15
     for t in range(4):
         lap(f"  pedestrian ways tier {t} ({TIER_NAMES[t]}): {int(np.count_nonzero(real_tier == t)):,}")
+    lap(f"  sheltered ways (skywalk/indoor/covered): {int(np.count_nonzero(real_shelter)):,}")
 
     no_sidewalk = np.isin(np.char.lower(ssw.astype(str)), ["no", "none", "separate"])
     tags = np.array([f"{h}#s" if ns else h for h, ns in zip(shw, no_sidewalk)], dtype=object)
-    
+
     side_g, side_h = strand_sidewalks(strands, tags, table)
     lap(f"{len(side_g):,} virtual sidewalk lines")
 
-    # NEW: Filter out virtual sidewalks on major roads
     MAJOR_ROADS = {"primary", "secondary", "trunk"}
     keep_virtual = np.array([str(h).split("#")[0] not in MAJOR_ROADS for h in side_h], dtype=bool)
     side_g = side_g[keep_virtual]
     side_h = side_h[keep_virtual]
     lap(f"{len(side_g):,} virtual sidewalks after removing major roads")
 
-    side_g, side_h = trim_overlap(side_g, side_h, real_g[real_safe])
+    # v31: a skywalk over a street must not delete the street's virtual sidewalks
+    side_g, side_h = trim_overlap(side_g, side_h, real_g[real_safe & ~real_shelter])
     lap(f"virtual pieces after trim: {len(side_g):,}")
 
     L = Lines([], [], [], [])
-    L.add(real_g, K_REAL, real_mult, 0.0, tier=real_tier)
+    L.add(real_g[~real_shelter], K_REAL, real_mult[~real_shelter], 0.0, tier=real_tier[~real_shelter])
+    L.add(real_g[real_shelter], K_SKYWALK, 1.0, 0.0, tier=T_SIDEWALK)
 
     sv_dist = sampled_distance_to_roads(sv_g, strands)
     sv_in_lot = area_fraction(sv_g, lots) >= PARKING_FRACTION
@@ -1026,6 +1425,11 @@ def build_network(edges, buildings=None, parking=None):
                 L.add(zg, K_CROSS, np.array([ROAD[h][2] for h in zbase]), np.array([ROAD[h][3] for h in zbase]), safe=np.isin(zbase, list(SAFE_CROSSING_HIGHWAYS)))
                 lap(f"zebra crossings added: {len(zg):,}")
 
+    # ── v30 ── station internals ─────────────────────────────────────────────
+    station_data = load_gtfs_station_data(GTFS_DIR)
+    build_station_subgraph(L, station_data, crs)
+    lap("station subgraph done")
+
     n_cut = node_crossings(L)
     n_cross = classify_crossings(L, strands, tags)
     n_spur = prune_spurs(L)
@@ -1038,18 +1442,26 @@ def build_network(edges, buildings=None, parking=None):
     lap(f"graph: {len(data['nx']):,} nodes, {len(data['u']):,} edges")
     return data
 
+
 def load():
     stamp = os.path.getmtime(PBF)
+    gtfs = _gtfs_stamps()
     if os.path.exists(CACHE):
         with open(CACHE, "rb") as f:
             c = pickle.load(f)
-        if c.get("stamp") == stamp and c.get("version") == BUILD_VERSION:
+        if (c.get("stamp") == stamp
+                and c.get("version") == BUILD_VERSION
+                and c.get("gtfs_stamps") == gtfs):
             print("Loaded cached graph.")
             return c
     import pyrosm
     print(f"Reading {PBF}...")
     osm = pyrosm.OSM(PBF)
-    edges = osm.get_network(network_type="all", extra_attributes=["foot", "access", "footway", "service", "sidewalk"])
+    edges = osm.get_network(
+        network_type="all",
+        extra_attributes=["foot", "access", "footway", "service", "sidewalk",
+                          "covered", "indoor", "tunnel", "name", "bridge", "layer"],   # v31: shelter tags
+    )
     buildings = None
     try: buildings = osm.get_buildings()
     except Exception: pass
@@ -1061,9 +1473,10 @@ def load():
     except Exception as exc:
         print(f"  (parking lots not loaded: {exc})")
     data = build_network(edges, buildings, parking)
-    data["stamp"], data["version"] = stamp, BUILD_VERSION
+    data["stamp"], data["version"], data["gtfs_stamps"] = stamp, BUILD_VERSION, gtfs
     with open(CACHE, "wb") as f: pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
     return data
+
 
 # ── Routing Engine ──────────────────────────────────────────────────────────────────
 def init(data=None):
@@ -1096,7 +1509,8 @@ def init(data=None):
     deg = np.asarray(g.degree())
     giant = int(np.bincount(comp[deg > 0]).argmax()) if np.any(deg > 0) else 0
     counts = np.diff(OFFSETS)
-    snappable = np.isin(KIND, SNAPPABLE) & (counts >= 2)
+    # v31: skywalks are routable but never snap targets (see SNAP_QUERY_KINDS)
+    snappable = np.isin(KIND, SNAP_QUERY_KINDS) & (counts >= 2)
     ids = np.flatnonzero(snappable)
     gi = np.repeat(np.arange(len(U)), counts)
     mask = snappable[gi]
@@ -1117,13 +1531,19 @@ def init(data=None):
     in_safe_main = safe_comp[U[safe_ids]] == safe_giant if len(safe_ids) else np.zeros(0, dtype=bool)
     SAFE_MAIN_IDS = safe_ids[in_safe_main]
     SAFE_MAIN_TREE = shapely.STRtree(safe_lines[in_safe_main]) if np.any(in_safe_main) else None
+    sky = KIND == K_SKYWALK
+    if sky.any():
+        print(f"Skywalk edges: {int(sky.sum()):,} "
+              f"({int((comp[U[sky]] == giant).sum()):,} in main network)")
     print(f"Ready. {len(ids):,} clickable segments ({len(MAIN_IDS):,} main).")
     init_risk()
+
 
 def _arr(x, code):
     a = array(code)
     a.frombytes(np.ascontiguousarray(x, dtype=np.float64 if code == "d" else np.int64).tobytes())
     return a
+
 
 def init_risk():
     global RISK_WL, NXL, NYL, H_TO, H_DEP, H_ARR, ADJ_PTR, ADJ_H
@@ -1155,6 +1575,7 @@ def init_risk():
     ISX = bytes((KIND == K_CROSS).astype(np.uint8))
     EUX, EUY, EVX, EVY = NX[U], NY[U], NX[V], NY[V]
 
+
 def _snap_edge(e, px, py):
     p = np.array([px, py], dtype=float)
     seg = COORDS[OFFSETS[e]:OFFSETS[e + 1]]
@@ -1180,10 +1601,12 @@ def _snap_edge(e, px, py):
         ],
     }
 
+
 def _nearest_snap(tree, ids, px, py):
     if tree is None or len(ids) == 0: return None
     local_idx = int(tree.nearest(shapely.points(px, py)))
     return _snap_edge(int(ids[local_idx]), px, py)
+
 
 def snap_to_path(lon, lat, main_only=False):
     px, py = FWD.transform(lon, lat)
@@ -1194,6 +1617,7 @@ def snap_to_path(lon, lat, main_only=False):
     safe = _nearest_snap(SAFE_MAIN_TREE, SAFE_MAIN_IDS, px, py)
     if safe is not None and safe["dist"] <= SAFE_SNAP_RADIUS_M and safe["dist"] < nearest["dist"] + 10.0: return safe
     return nearest
+
 
 def smooth(xy, radius=SMOOTH_RADIUS):
     keep = np.r_[True, np.hypot(*np.diff(xy, axis=0).T) > 1e-6]
@@ -1212,11 +1636,13 @@ def smooth(xy, radius=SMOOTH_RADIUS):
     out.append(p[-1])
     return np.array(out)
 
+
 def _same_edge_route(s, t):
     seg, (a, b) = s["seg"], sorted((s, t), key=lambda x: x["pos"])
     line = np.vstack((a["pt"], seg[a["i"] + 1: b["i"] + 1], b["pt"]))
     if s["pos"] > t["pos"]: line = line[::-1]
     return line, abs(s["frac"] - t["frac"]) * float(LENGTH[s["e"]])
+
 
 def _turn_angle(a_in, a_out): return abs((a_out - a_in + math.pi) % (2 * math.pi) - math.pi)
 def _turn_pen(a_in, a_out):
@@ -1224,11 +1650,13 @@ def _turn_pen(a_in, a_out):
     if d <= _TURN_FREE: return 0.0
     return TURN_PEN_M * min(1.0, (d - _TURN_FREE) / (_TURN_FULL - _TURN_FREE))
 
+
 def _heading_of(xy):
     for k in range(len(xy) - 1, 0, -1):
         dx, dy = xy[k][0] - xy[k - 1][0], xy[k][1] - xy[k - 1][1]
         if dx * dx + dy * dy > 1e-6: return math.atan2(dy, dx)
     return None
+
 
 def _make_ctx(s, t):
     ax, ay = float(s["pt"][0]), float(s["pt"][1])
@@ -1247,10 +1675,12 @@ def _make_ctx(s, t):
     ctx["dev"] = 1.0 + DEV_W * x * x
     return ctx
 
+
 def _weights(ctx, wi):
     if ctx is None or ctx.get("dev") is None: return RISK_WL[wi]
     if wi not in ctx["w"]: ctx["w"][wi] = _arr(RISK_W[wi] * ctx["dev"], "d")
     return ctx["w"][wi]
+
 
 def _wiggle(line, ab):
     ax, ay, bx, by = ab
@@ -1259,6 +1689,7 @@ def _wiggle(line, ab):
     if l2 < 1.0: return 0.0
     u = np.clip(((line[:, 0] - ax) * dx + (line[:, 1] - ay) * dy) / l2, 0.0, 1.0)
     return float(np.hypot(line[:, 0] - (ax + u * dx), line[:, 1] - (ay + u * dy)).mean())
+
 
 def _search(s, t, wi, penal, limit_on, ctx=None):
     w = _weights(ctx, wi)
@@ -1332,6 +1763,7 @@ def _search(s, t, wi, penal, limit_on, ctx=None):
     if zero is not None and (found is None or zero[0] <= found[0]): return zero
     return found
 
+
 def _candidate(s, t, wi, penal=None, ctx=None):
     res = _search(s, t, wi, penal, True, ctx) or _search(s, t, wi, penal, False, ctx)
     if res is None: return None
@@ -1388,6 +1820,7 @@ def _candidate(s, t, wi, penal=None, ctx=None):
         "wiggle": _wiggle(line, ctx["ab"]) if ctx else 0.0,
     }
 
+
 def _same_edge_candidate(s, t):
     line, dist = _same_edge_route(s, t)
     risky = not SAFE[s["e"]]
@@ -1399,11 +1832,14 @@ def _same_edge_candidate(s, t):
         "segments": [{"reliable": not risky, "distance": dist, "coordinates": np.column_stack((lon, lat)).tolist()}],
     }]
 
+
 def _score(c):
     return (c["minutes"] + RISK_MIN_PER_100M * c["unreliable_m"] / 100.0 + TURN_MIN * c["turns"] + CROSS_MIN * c.get("crossings", 0) + WIGGLE_MIN_PER_100M * c.get("wiggle", 0.0) / 100.0)
 
+
 def _reliable_tolerance(fastest_min):
     return min(RELIABLE_TOL_MAX_MIN, max(RELIABLE_TOL_MIN, RELIABLE_TOL_FRAC * fastest_min))
+
 
 def _pick(cands):
     fastest = min(cands, key=lambda c: c["minutes"])
@@ -1414,11 +1850,13 @@ def _pick(cands):
     reliable = min(cands, key=lambda c: (round(c["unreliable_m"] / RELIABLE_BUCKET_M), c["minutes"]))
     return rec, fastest, reliable
 
+
 def _overlap(a, b):
     shared = a["edge_set"] & b["edge_set"]
     if not shared: return 0.0
     sl = float(LENGTH[np.fromiter(shared, dtype=int)].sum())
     return sl / max(1.0, min(a["edge_len"], b["edge_len"]))
+
 
 def solve_alternatives(s, t):
     if s["e"] == t["e"]:
@@ -1482,6 +1920,7 @@ def solve_alternatives(s, t):
         c["score"] = _score(c)
     return chosen
 
+
 def _public(c, smooth_on):
     line = smooth(c["line"]) if smooth_on else c["line"]
     lon, lat = INV.transform(line[:, 0], line[:, 1])
@@ -1493,6 +1932,7 @@ def _public(c, smooth_on):
         "summary": (f"{c['minutes']:.0f} min, {c['distance']:.0f} m, {c['turns']} turns, {c['unreliable_m']:.0f} m less reliable"),
         "coordinates": np.column_stack((lon, lat)).tolist(), "segments": c["segments"],
     }
+
 
 def _routes_for(start_lat, start_lon, end_lat, end_lon, smooth_route):
     s = snap_to_path(start_lon, start_lat)
@@ -1513,14 +1953,17 @@ def _routes_for(start_lat, start_lon, end_lat, end_lon, smooth_route):
     if note: out["note"] = note
     return out
 
+
 # ── FastAPI App Setup ───────────────────────────────────────────────────────────────
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"])
+
 
 @app.get("/routes")
 def get_routes(start_lat: float, start_lon: float, end_lat: float, end_lon: float, smooth_route: int = 0):
     try: return _routes_for(start_lat, start_lon, end_lat, end_lon, bool(smooth_route))
     except Exception as e: return {"error": str(e)}
+
 
 @app.get("/route")
 def get_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float, smooth_route: int = 0):
@@ -1530,6 +1973,7 @@ def get_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float
     out = {"coordinates": r["coordinates"], "segments": r["segments"], "snap_start": res["snap_start"], "snap_end": res["snap_end"], "distance": r["distance"], "minutes": r["minutes"], "unreliable_m": r["unreliable_m"], "route_tier": ",".join(r["tags"])}
     if "note" in res: out["note"] = res["note"]
     return out
+
 
 @app.get("/transfer_stops")
 def get_transfer_stops():
@@ -1549,10 +1993,11 @@ def get_transfer_stops():
         })
     return {"type": "FeatureCollection", "features": features}
 
+
 @app.get("/debug-paths")
 def get_debug_paths(): return debug_paths_geojson
 
-# ── Transfers API ──
+
 def _reverse(rec):
     r = dict(rec)
     swap = [("from_stop", "to_stop"), ("from_name", "to_name"), ("from_lat", "to_lat"), ("from_lon", "to_lon"), ("routes_from", "routes_to"), ("snap_from_m", "snap_to_m")]
@@ -1562,12 +2007,13 @@ def _reverse(rec):
     if "segments" in rec: r["segments"] = rev(rec["segments"])
     return r
 
+
 @app.get("/transfers/stop")
 def transfers_at_stop(stop_id: str):
     out = []
     if not os.path.exists(TRANSFERS_FILE):
         return {"transfers": []}
-    
+
     with open(TRANSFERS_FILE, "r", encoding="utf-8") as f:
         for line in f:
             if not line.strip(): continue
@@ -1576,7 +2022,7 @@ def transfers_at_stop(stop_id: str):
                 is_from = rec["from_stop"] == stop_id
                 if not is_from:
                     rec = _reverse(rec)
-                
+
                 all_coords = []
                 for seg in rec.get("segments", []):
                     all_coords.extend(seg["coordinates"])
@@ -1601,13 +2047,16 @@ def transfers_at_stop(stop_id: str):
                 out.append(formatted)
     return {"transfers": out}
 
+
 def _hav(lat1, lon1, lat2, lon2):
     p = math.pi / 180
     a = (math.sin((lat2 - lat1) * p / 2) ** 2 + math.cos(lat1 * p) * math.cos(lat2 * p) * math.sin((lon2 - lon1) * p / 2) ** 2)
     return 12742000 * math.asin(math.sqrt(a))
 
+
 def _segments(route):
     return [{"reliable": bool(s["reliable"]), "distance": round(float(s["distance"]), 1), "coordinates": [[round(x, 6), round(y, 6)] for x, y in s["coordinates"]]} for s in route["segments"]]
+
 
 def solve_pair(task):
     key, a, b, straight, subway = task
@@ -1642,16 +2091,18 @@ def solve_pair(task):
     })
     return rec
 
+
 def _init_worker():
     init()
+
 
 def run_precompute(args):
     init()
     xy_of = FWD.transform
-    
+
     stops = pd.read_csv(os.path.join(args.gtfs, "stops.txt"), dtype=str).dropna(subset=["stop_lat", "stop_lon"])
     stops = stops[pd.to_numeric(stops["stop_lat"], errors="coerce").notna()].set_index("stop_id")
-    
+
     if os.path.exists(os.path.join(args.gtfs, "stop_times.txt")):
         trips = pd.read_csv(os.path.join(args.gtfs, "trips.txt"), dtype=str)
         trip_to_route = dict(zip(trips["trip_id"], trips["route_id"]))
@@ -1666,34 +2117,34 @@ def run_precompute(args):
     info = {}
     for sid, row in stops.iterrows():
         info[sid] = (sid, float(row["stop_lat"]), float(row["stop_lon"]), row.get("stop_name", ""), sorted(stop_to_routes.get(sid, [])))
-    
+
     print("Loading transfer pairs from transfer_points.csv...")
     tp_file = "transfer_points.csv"
     if not os.path.exists(tp_file):
         sys.exit(f"Missing {tp_file}. Run plot_simplified.py first!")
-    
+
     tp_df = pd.read_csv(tp_file)
     pairs = {}
-    
+
     for _, row in tp_df.iterrows():
         sid = str(row["stop_id"])
         targets = str(row.get("transfer_to_stop_ids", ""))
         if not targets or pd.isna(targets):
             continue
-            
+
         for tid in targets.split("|"):
             tid = tid.strip()
             if not tid or tid == sid or tid not in info:
                 continue
-            
+
             a, b = sorted((sid, tid))
             d = _hav(info[a][1], info[a][2], info[b][1], info[b][2])
-            
+
             if (a, b) not in pairs or d < pairs[(a, b)][0]:
                 pairs[(a, b)] = (d, False)
 
     print(f"{len(pairs):,} transfer pairs found in CSV.")
-    
+
     done = set()
     if os.path.exists(args.out):
         with open(args.out, encoding="utf-8") as f:
@@ -1705,14 +2156,14 @@ def run_precompute(args):
     tasks = []
     for (a, b), (d, sub) in sorted(pairs.items()):
         key = f"{a}|{b}"
-        if key not in done: 
+        if key not in done:
             tasks.append((key, info[a], info[b], d, sub))
-            
-    if args.limit: 
+
+    if args.limit:
         tasks = tasks[: args.limit]
-        
+
     print(f"{len(tasks):,} to compute")
-    if not tasks: 
+    if not tasks:
         return finish(args.out)
 
     t0 = time.time()
@@ -1736,12 +2187,14 @@ def run_precompute(args):
                 _progress(n, len(tasks), t0, out)
     finish(args.out)
 
+
 def _progress(n, total, t0, out):
     if n % 200 == 0 or n == total:
         out.flush()
         rate = n / max(time.time() - t0, 1e-6)
         eta = (total - n) / max(rate, 1e-6)
         print(f"  {n:,}/{total:,}  {rate:.1f} pairs/s  ETA {eta / 60:.1f} min")
+
 
 def finish(path):
     if not os.path.exists(path):
@@ -1760,7 +2213,7 @@ def finish(path):
     print(f"\nWrote {len(df):,} transfers -> {path}  (summary: {csv})")
     print(f"  {bad:,} with no path, {flagged:,} flagged")
 
-# ── Main Entry Point ───────────────────────────────────────────────────────────────
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--precompute", action="store_true", help="Run transfer precomputation")

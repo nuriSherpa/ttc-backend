@@ -1,4 +1,4 @@
-# ── Build stage: install Python deps into /install ────────────────────
+# Build stage: install Python deps into /install
 FROM python:3.11-slim-bookworm AS deps
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -9,7 +9,7 @@ WORKDIR /deps
 COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
-# ── Runtime stage ─────────────────────────────────────────────────────
+# Runtime stage
 FROM python:3.11-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -23,11 +23,11 @@ COPY --from=deps /install /usr/local
 WORKDIR /app
 COPY vendor/ /app/vendor/
 COPY walk_build.py db.py poll.sh /app/
-COPY scripts/ /app/scripts/  
+COPY scripts/ /app/scripts/
 
 RUN chmod +x /app/poll.sh && chown -R walker:walker /app \
- && mkdir -p /state/cache /state/gtfs /state/osm \
- && chown -R walker:walker /state
+ && mkdir -p /state/cache /state/gtfs /state/osm /data/walkgraph \
+ && chown -R walker:walker /state /data
 
 USER walker
 ENTRYPOINT ["/app/poll.sh"]

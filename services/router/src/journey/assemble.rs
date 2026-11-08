@@ -68,15 +68,23 @@ pub fn assemble(
         .map(|l| depart_at + Duration::seconds(l.depart_s as i64))
         .unwrap_or(depart_at);
 
-    let geometry: Vec<[f64; 2]> = out_legs
-        .iter()
-        .filter_map(|leg| match leg {
-            ResponseLeg::Walk(w) => w.shape.as_ref(),
-            ResponseLeg::Transit(t) => t.shape.as_ref(),
-            _ => None,
-        })
-        .flat_map(|pts| pts.iter().copied())
-        .collect();
+    // SPEED: pre-allocate for the average route (~1024 pts)
+    let mut geometry: Vec<[f64; 2]> = Vec::with_capacity(1024);
+    for leg in &out_legs {
+        match leg {
+            ResponseLeg::Walk(w) => {
+                if let Some(pts) = &w.shape {
+                    geometry.extend_from_slice(pts);
+                }
+            }
+            ResponseLeg::Transit(t) => {
+                if let Some(pts) = &t.shape {
+                    geometry.extend_from_slice(pts);
+                }
+            }
+            _ => {}
+        }
+    }
 
     JourneyResponse {
         legs: out_legs,
@@ -128,9 +136,9 @@ fn convert_leg(
     dest_candidate: Option<&Candidate>,
 ) -> ResponseLeg {
     match leg.kind {
-        LegKind::OriginWalk => {
-            let (walk_m, straight_m, detour, breakdown) =
-                walk_facts(origin_candidate, 0.0);
+                LegKind::OriginWalk => {
+            let (walk_m, straight_m, detour, breakdown, shape) =
+                walk_facts(origin_candidate, 0.0);                                  // <-- 5 items now
             let to_stop = &graph.stops[leg.to_stop as usize];
 
             ResponseLeg::Walk(WalkLeg {
@@ -140,29 +148,28 @@ fn convert_leg(
                     lon: origin.lon,
                     label: "Origin".into(),
                     stop_id: None,
-                },
+                },                                                                  // <-- ONLY Location fields here
                 to: Location {
                     lat: to_stop.lat,
                     lon: to_stop.lon,
                     label: to_stop.name.clone(),
                     stop_id: Some(to_stop.stop_id.clone()),
-                },
+                },                                                                  // <-- ONLY Location fields here
                 depart_at: depart_at + Duration::seconds(leg.depart_s as i64),
                 arrive_at: depart_at + Duration::seconds(leg.arrive_s as i64),
                 duration_s: leg.arrive_s.saturating_sub(leg.depart_s),
                 distance_m: walk_m,
                 distance_m_straight: straight_m,
                 detour_factor: detour,
-                breakdown,
-                shape: None,
+                breakdown,                                                          // <-- OUTER WalkLeg fields
+                shape,                                                              // <-- OUTER WalkLeg fields
                 flags: None,
                 unreliable_pct: None,
             })
         }
-
-        LegKind::DestWalk => {
-            let (walk_m, straight_m, detour, breakdown) =
-                walk_facts(dest_candidate, 0.0);
+                LegKind::DestWalk => {
+            let (walk_m, straight_m, detour, breakdown, shape) =
+                walk_facts(dest_candidate, 0.0);                                    // <-- 5 items now
             let from_stop = &graph.stops[leg.from_stop as usize];
 
             ResponseLeg::Walk(WalkLeg {
@@ -186,7 +193,7 @@ fn convert_leg(
                 distance_m_straight: straight_m,
                 detour_factor: detour,
                 breakdown,
-                shape: None,
+                shape,
                 flags: None,
                 unreliable_pct: None,
             })
@@ -236,7 +243,7 @@ fn convert_leg(
             })
         }
 
-        LegKind::Transit => {
+                LegKind::Transit => {
             let trip_idx = leg
                 .trip_idx
                 .expect("Transit leg must have trip_idx (invariant of reconstruct)");
@@ -263,6 +270,7 @@ fn convert_leg(
                     text_color: route.text_color.clone().unwrap_or_else(|| "#ffffff".into()),
                     route_type: route.route_type,
                 },
+                trip_id: trip.trip_id.clone(),
                 headsign,
                 from_stop: stop_to_info(from_stop),
                 to_stop: stop_to_info(to_stop),
@@ -271,6 +279,8 @@ fn convert_leg(
                 duration_s: leg.arrive_s.saturating_sub(leg.depart_s),
                 intermediate_stops: intermediate,
                 shape: slice_transit_shape(graph, trip_idx, leg.from_stop, leg.to_stop),
+                occupancy: None,
+                reliability_pct: None,
             })
         }
     }
@@ -279,15 +289,17 @@ fn convert_leg(
 fn walk_facts(
     candidate: Option<&Candidate>,
     fallback_straight: f64,
-) -> (f64, f64, f64, Option<crate::walk::types::WalkBreakdown>) {
+) -> (f64, f64, f64, Option<crate::walk::types::WalkBreakdown>, Option<Vec<[f64; 2]>>) {
     if let Some(c) = candidate {
         if let Some(est) = c.walk_estimate.as_ref() {
-            let detour = est.breakdown.detour_factor.unwrap_or(1.30);
-            return (est.walk_m, c.raw_distance_m, detour, Some(est.breakdown.clone()));
+            let straight = c.raw_distance_m;
+            let real_walk_m = est.walk_m;
+            let actual_detour = if straight > 1.0 { real_walk_m / straight } else { 1.30 };
+            return (real_walk_m, straight, actual_detour, Some(est.breakdown.clone()), est.shape.clone());
         }
-        return (0.0, c.raw_distance_m, 1.30, None);
+        return (0.0, c.raw_distance_m, 1.30, None, None);
     }
-    (0.0, fallback_straight, 1.30, None)
+    (0.0, fallback_straight, 1.30, None, None)
 }
 
 fn build_wait(
@@ -430,29 +442,42 @@ fn slice_transit_shape(
     let mut to_ord: Option<u32> = None;
     for i in 0..len {
         let ps = &graph.pattern_stops_flat[(base + i) as usize];
-        if ps.stop_idx == from_stop_idx {
-            from_ord = Some(i);
-        }
-        if ps.stop_idx == to_stop_idx {
-            to_ord = Some(i);
-            break;
-        }
+        if ps.stop_idx == from_stop_idx { from_ord = Some(i); }
+        if ps.stop_idx == to_stop_idx { to_ord = Some(i); break; }
     }
     let (from_ord, to_ord) = (from_ord?, to_ord?);
-    if from_ord >= to_ord {
-        return None;
-    }
+    if from_ord >= to_ord { return None; }
 
     let (start, _) = graph.pattern_shape_positions[(base + from_ord) as usize];
     let (end, _)   = graph.pattern_shape_positions[(base + to_ord)   as usize];
 
     let lo = start as usize;
-    let hi = (end as usize).min(shape.len());
+    
+    // +1 includes the final vertex so we capture the end of the track segment
+    let hi = (end as usize + 1).min(shape.len());
+    
     if hi <= lo + 1 {
         return None;
     }
 
-    Some(shape[lo..hi].iter().map(|p| [p[0], p[1]]).collect())
+    // 1. Extract the raw GTFS shape slice
+    let mut pts: Vec<[f64; 2]> = shape[lo..hi].iter().map(|p| [p[0], p[1]]).collect();
+
+    // 2. Force the shape to connect perfectly to the platforms
+    let from_stop = &graph.stops[from_stop_idx as usize];
+    let to_stop = &graph.stops[to_stop_idx as usize];
+
+    // Snap the first point to the boarding platform
+    if let Some(first) = pts.first_mut() {
+        *first = [from_stop.lat, from_stop.lon];
+    }
+    
+    // Snap the last point to the alighting platform
+    if let Some(last) = pts.last_mut() {
+        *last = [to_stop.lat, to_stop.lon];
+    }
+
+    Some(pts)
 }
 
 fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {

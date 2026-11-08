@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package raptor;
+
+service RaptorService {
+  rpc PlanJourney (PlanRequest) returns (PlanResponse);
+  rpc GetLiveDelays (LiveRequest) returns (LiveResponse);
+}
+
+message PlanRequest {
+  double origin_lat = 1;
+  double origin_lon = 2;
+  double dest_lat = 3;
+  double dest_lon = 4;
+  string depart_at = 5; // ISO8601 string
+  bool wheelchair_accessible = 6;
+}
+
+message PlanResponse {
+  // Re-use your existing JSON shape serialized as a string, 
+  // OR define detailed nested Protobuf messages for the Journey.
+  string journey_json = 1; 
+}
+
+message LiveRequest {
+  repeated string trip_ids = 1;
+}
+
+message LiveResponse {
+  string delays_json = 1;
+}

@@ -109,19 +109,32 @@ pub struct WalkLeg {
 #[derive(Debug, Clone, Serialize)]
 pub struct TransitLeg {
     pub route: RouteInfo,
+    pub trip_id: String,
     pub headsign: String,
     pub from_stop: StopInfo,
     pub to_stop: StopInfo,
     pub depart_at: DateTime<Utc>,
     pub arrive_at: DateTime<Utc>,
     pub duration_s: u32,
-    /// Stops passed through strictly between `from_stop` and `to_stop`.
     pub intermediate_stops: Vec<IntermediateStop>,
 
-    /// GTFS shape polyline [[lat, lon], ...] for this leg.
-    /// None until ref.pattern_shapes is loaded (separate PR).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Vec<[f64; 2]>>,
+
+    /// Live crowding for the vehicle, only for imminent departures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occupancy: Option<Occupancy>,
+
+    /// Historical on-time score (0-100) for this route at this hour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reliability_pct: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Occupancy {
+    pub status: String,
+    pub level: u8,
+    pub as_of: DateTime<Utc>,
 }
 
 /// A wait at a stop between two legs.

@@ -22,7 +22,16 @@ pub fn filter(journeys: Vec<Journey>, max_candidates: usize) -> Vec<Journey> {
 
     // Sort by arrival so the earliest survives first
     let mut sorted = journeys;
-    sorted.sort_by_key(|j| j.arrive_s);
+    sorted.sort_by(|a, b| {
+        a.arrive_s
+            .cmp(&b.arrive_s)
+            .then(a.num_transfers.cmp(&b.num_transfers))
+            .then(
+                a.total_walk_m
+                    .partial_cmp(&b.total_walk_m)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
 
     let mut kept: Vec<Journey> = Vec::with_capacity(max_candidates);
 

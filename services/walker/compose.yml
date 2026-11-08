@@ -17,6 +17,7 @@ services:
       PBF: /state/osm/toronto-extract.osm.pbf
       CACHE_DIR: /state/cache
       GTFS_DIR: /state/gtfs
+      WALKGRAPH_DIR: /data/walkgraph
       PGHOST: postgres
       PGUSER: ttc_worker
       PGPASSWORD: ${WORKER_DB_PASSWORD}
@@ -28,12 +29,10 @@ services:
       - ../../data/osm:/state/osm:ro
       - ../../data/gtfs:/state/gtfs:ro
       - walker_cache:/state/cache
+      - walkgraph:/data/walkgraph:rw
     healthcheck:
       test: ['CMD', 'pgrep', '-f', 'poll.sh']
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
-
-volumes:
-  walker_cache:

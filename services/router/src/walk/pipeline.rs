@@ -9,6 +9,7 @@ pub async fn estimate(ctx: &WalkContext<'_>) -> WalkEstimate {
         walk_m: 0.0,
         confidence: 1.0,
         breakdown: Default::default(),
+        shape: None,
     };
 
     base_distance::apply(ctx, &mut est);

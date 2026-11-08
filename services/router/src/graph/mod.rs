@@ -8,3 +8,4 @@ pub mod weather;
 pub mod reliability;
 
 pub use types::Graph;
+pub mod walk;

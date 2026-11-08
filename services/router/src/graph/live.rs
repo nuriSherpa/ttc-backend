@@ -1,6 +1,6 @@
 //! Layer 10 — live delay cache from `rt.stop_eta`.
 //!
-//! Loads predicted arrival times into a `HashMap` refreshed every 30s from
+//! Loads predicted arrival times into a hash map refreshed every 30s from
 //! `AppState`. RAPTOR consumes it at board-decision time to reflect real
 //! arrival times instead of schedule.
 //!
@@ -8,10 +8,9 @@
 //! in the current ingestor, so we compare `predicted_at` directly against
 //! the scheduled departure from `ref.departures`.
 
-use std::collections::HashMap;
-
 use anyhow::Context;
 use chrono::{DateTime, NaiveDate, Utc};
+use rustc_hash::{FxHashMap, FxHashSet};
 use sqlx::PgPool;
 use tracing::info;
 
@@ -33,7 +32,10 @@ pub struct LiveDelays {
     /// are only stable within one feed version.
     pub feed_version: String,
     /// `(trip_idx, epoch_day, stop_sequence) -> predicted_at`
-    pub map: HashMap<(u32, i32, i32), DateTime<Utc>>,
+    pub map: FxHashMap<(u32, i32, i32), DateTime<Utc>>,
+    /// Every `trip_idx` that appears in `map`. Lets the hot loop skip
+    /// lookups for the (vast majority of) trips with no live data.
+    pub live_trips: FxHashSet<u32>,
     pub loaded_at: DateTime<Utc>,
     pub row_count: usize,
 }
@@ -42,12 +44,19 @@ impl LiveDelays {
     pub fn empty() -> Self {
         Self {
             feed_version: String::new(),
-            map: HashMap::new(),
+            map: FxHashMap::default(),
+            live_trips: FxHashSet::default(),
             loaded_at: Utc::now(),
             row_count: 0,
         }
     }
 
+    #[inline]
+    pub fn has_trip(&self, trip_idx: u32) -> bool {
+        self.live_trips.contains(&trip_idx)
+    }
+
+    #[inline]
     pub fn get(
         &self,
         trip_idx: u32,
@@ -72,7 +81,9 @@ pub async fn load(pg: &PgPool, graph: &Graph) -> anyhow::Result<LiveDelays> {
     .await
     .context("loading rt.stop_eta")?;
 
-    let mut map = HashMap::with_capacity(rows.len());
+    let mut map: FxHashMap<(u32, i32, i32), DateTime<Utc>> =
+        FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
+    let mut live_trips: FxHashSet<u32> = FxHashSet::default();
     let mut unresolved = 0usize;
     for (trip_id, service_date, stop_sequence, predicted_at) in &rows {
         if let Some(&trip_idx) = graph.trip_idx_by_id.get(trip_id) {
@@ -80,6 +91,7 @@ pub async fn load(pg: &PgPool, graph: &Graph) -> anyhow::Result<LiveDelays> {
                 (trip_idx, days_from_epoch(*service_date), *stop_sequence),
                 *predicted_at,
             );
+            live_trips.insert(trip_idx);
         } else {
             unresolved += 1;
         }
@@ -96,6 +108,7 @@ pub async fn load(pg: &PgPool, graph: &Graph) -> anyhow::Result<LiveDelays> {
         feed_version: graph.feed_version.clone(),
         row_count: map.len(),
         map,
+        live_trips,
         loaded_at: Utc::now(),
     })
 }

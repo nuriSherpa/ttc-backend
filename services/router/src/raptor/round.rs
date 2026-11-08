@@ -1,4 +1,5 @@
 use chrono::{DateTime, NaiveDate, Utc};
+use rustc_hash::FxHashMap;
 use tracing::debug;
 
 use crate::context::loader::UserPrefs;
@@ -63,6 +64,9 @@ pub fn expand_round(
     let mut result = RoundResult::default();
     let live_ok = !live.feed_version.is_empty() && live.feed_version == graph.feed_version;
 
+    // (trip, service day) -> (earliest position scanned this round, boarded with live data?)
+    let mut scanned: FxHashMap<(u32, i32), (usize, bool)> = FxHashMap::default();
+
     for &from_stop_idx in marked {
         let from_arrival = best[from_stop_idx as usize].arrival_s;
         if from_arrival == INF {
@@ -77,19 +81,30 @@ pub fn expand_round(
         };
         let board_after_with_margin = board_after + boarding_margin;
 
+        // Anything scheduled earlier than this can't be caught even with the
+        // largest accepted live delay, so binary search can skip it.
+        let earliest_sched =
+            board_after_with_margin - chrono::Duration::seconds(MAX_LIVE_DELTA_S);
+
+        // (pattern, stop_sequence) -> earliest effective departure boarded at this stop.
+        let mut pattern_best: Vec<(u32, i32, DateTime<Utc>)> = Vec::new();
+
         for date in service_dates {
             let epoch_day = days_from_epoch(*date);
             let Some(departures) = graph.departures_at(from_stop_idx, *date) else {
                 continue;
             };
 
-            for d in departures {
-                // Layer 9: skip banned routes for alternative search
+            // Assumes `departures` is sorted by `departs_at`.
+            let first = departures.partition_point(|d| d.departs_at < earliest_sched);
+
+            for d in &departures[first..] {
                 if !banned_routes.is_empty() && banned_routes.contains(&d.route_idx) {
                     continue;
                 }
 
-                let live_pred = if live_ok {
+                let trip_has_live = live_ok && live.has_trip(d.trip_idx);
+                let live_pred = if trip_has_live {
                     live.get(d.trip_idx, epoch_day, d.stop_sequence)
                 } else {
                     None
@@ -107,28 +122,90 @@ pub fn expand_round(
                 }
                 result.boardable_count += 1;
 
+                // Only the first catchable trip of each pattern can improve
+                // downstream arrivals; later ones on the same pattern are slower.
+                match pattern_best
+                    .iter_mut()
+                    .find(|e| e.0 == d.pattern_idx && e.1 == d.stop_sequence)
+                {
+                    Some(e) => {
+                        if effective >= e.2 {
+                            continue;
+                        }
+                        e.2 = effective;
+                    }
+                    None => pattern_best.push((d.pattern_idx, d.stop_sequence, effective)),
+                }
+
                 let trip_stops = graph.trip_stops(d.trip_idx);
-                let Some(start_pos) = trip_stops
-                    .iter()
-                    .position(|ts| ts.stop_sequence == d.stop_sequence)
-                else {
+
+                // stop_sequence increases along a trip; fall back to linear if it misses.
+                let start_pos = match trip_stops
+                    .binary_search_by_key(&d.stop_sequence, |ts| ts.stop_sequence)
+                {
+                    Ok(p) => Some(p),
+                    Err(_) => trip_stops
+                        .iter()
+                        .position(|ts| ts.stop_sequence == d.stop_sequence),
+                };
+                let Some(start_pos) = start_pos else {
                     continue;
                 };
+
+                // Skip a trip already scanned from an earlier-or-equal position this
+                // round, but only when neither boarding used live data.
+                let had_live = live_pred.is_some();
+                let key = (d.trip_idx, epoch_day);
+                if let Some(&(prev_pos, prev_live)) = scanned.get(&key) {
+                    if prev_pos <= start_pos && !prev_live && !had_live {
+                        continue;
+                    }
+                }
+                scanned
+                    .entry(key)
+                    .and_modify(|v| {
+                        if start_pos < v.0 {
+                            *v = (start_pos, had_live);
+                        }
+                    })
+                    .or_insert((start_pos, had_live));
 
                 let board_seconds = (effective - depart_at).num_seconds() as u32;
                 let base_dep_s = trip_stops[start_pos].departure_s.unwrap_or(0);
                 result.expanded_count += 1;
 
                 let mut last_known_s: i32 = base_dep_s;
+                let mut last_arrival_s = board_seconds;
 
                 for ts in &trip_stops[start_pos + 1..] {
-                    let stop_time = ts
-                        .departure_s
-                        .unwrap_or(last_known_s + DEFAULT_INTER_STOP_S);
+                    let stop_time = ts.departure_s.unwrap_or(last_known_s + DEFAULT_INTER_STOP_S);
                     last_known_s = stop_time;
 
                     let delta_s = stop_time.saturating_sub(base_dep_s).max(0) as u32;
-                    let arrival_s = board_seconds + delta_s;
+                    let static_arrival_s = board_seconds + delta_s;
+
+                    let live_pred_ts = if trip_has_live {
+                        live.get(d.trip_idx, epoch_day, ts.stop_sequence)
+                    } else {
+                        None
+                    };
+
+                    let mut arrival_s = match live_pred_ts {
+                        Some(_) => {
+                            let scheduled_at =
+                                d.departs_at + chrono::Duration::seconds(delta_s as i64);
+                            let eff = effective_departs(scheduled_at, live_pred_ts, depart_at);
+                            (eff - depart_at).num_seconds().max(0) as u32
+                        }
+                        None => static_arrival_s,
+                    };
+
+                    // Monotonicity guard: fall back to static if live data is out of order
+                    if arrival_s < board_seconds || arrival_s < last_arrival_s {
+                        arrival_s = static_arrival_s.max(last_arrival_s);
+                    }
+
+                    last_arrival_s = arrival_s;
 
                     let target_idx = ts.stop_idx;
                     if arrival_s < best[target_idx as usize].arrival_s {
@@ -146,6 +223,11 @@ pub fn expand_round(
             }
         }
     }
+
+    // A stop improved several times was pushed several times; dedupe so the
+    // transfer pass doesn't repeat identical work.
+    result.transit_improved.sort_unstable();
+    result.transit_improved.dedup();
 
     debug!(
         from_stops = marked.len(),
