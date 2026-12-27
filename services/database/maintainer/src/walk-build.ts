@@ -1,51 +1,35 @@
 import type { Pool } from 'pg';
 import type { Logger } from './logger.js';
 
-/**
- * Queue a walk build. If a previous successful build exists for this feed,
- * wipe stale walk/transfer data first (assumes the feed was just reloaded
- * with possibly-new stop coordinates). Retries of failed builds preserve
- * existing data so walker can resume.
- */
-export async function enqueueWalkBuild(pg: Pool, feedVersion: string, log: Logger): Promise<void> {
-  const { rows } = await pg.query<{ status: string }>(
-    'SELECT status FROM ops.walk_build WHERE feed_version = $1',
-    [feedVersion],
-  );
-  const prev = rows[0]?.status;
-
-  if (prev === 'ok') {
-    log.info({ feedVersion }, 'walk build: prior ok — wiping stale pairs');
-    await pg.query('DELETE FROM ref.walk_pairs     WHERE feed_version = $1', [feedVersion]);
-    await pg.query('DELETE FROM ref.transfer_pairs WHERE feed_version = $1', [feedVersion]);
-  }
-
-  await pg.query(
-    `
-    INSERT INTO ops.walk_build (feed_version, status, requested_at)
-    VALUES ($1, 'pending', now())
-    ON CONFLICT (feed_version) DO UPDATE SET
-      status       = 'pending',
-      error        = NULL,
-      requested_at = now(),
-      started_at   = NULL,
-      finished_at  = NULL,
-      n_pairs      = NULL,
-      n_computed   = NULL
-    `,
-    [feedVersion],
-  );
-  log.info({ feedVersion, prev: prev ?? 'none' }, 'walk build enqueued');
+export interface SnapshotHandle {
+  snapshotId: number;
+  status: 'building' | 'ready' | 'active' | 'failed' | 'superseded';
 }
 
-/**
- * Poll ops.walk_build until status='ok' or 'failed' or timeout.
- * Throws on failed/timeout so update-check aborts feed activation and
- * retries next tick.
- */
+/** Create-or-return the snapshot for the current set of active feeds. */
+export async function beginSnapshot(pg: Pool, walkerVersion: string): Promise<SnapshotHandle> {
+  const { rows } = await pg.query<{ begin_snapshot: string }>(
+    'SELECT ops.begin_snapshot($1) AS begin_snapshot',
+    [walkerVersion],
+  );
+  const snapshotId = Number(rows[0]!.begin_snapshot);
+  const { rows: st } = await pg.query<{ status: string }>(
+    'SELECT status FROM ops.network_snapshot WHERE snapshot_id = $1',
+    [snapshotId],
+  );
+  if (!st[0]) throw new Error(`snapshot ${snapshotId} vanished`);
+  return { snapshotId, status: st[0].status as SnapshotHandle['status'] };
+}
+
+/** Enqueue (or retry) a walk build for this snapshot. */
+export async function requestWalkBuild(pg: Pool, snapshotId: number): Promise<void> {
+  await pg.query('SELECT ops.request_walk_build($1)', [snapshotId]);
+}
+
+/** Poll until snapshot reaches 'ready'/'active', or fails / times out. */
 export async function waitForWalkBuild(
   pg: Pool,
-  feedVersion: string,
+  snapshotId: number,
   timeoutMs: number,
   log: Logger,
 ): Promise<void> {
@@ -54,37 +38,51 @@ export async function waitForWalkBuild(
 
   while (Date.now() - started < timeoutMs) {
     const { rows } = await pg.query<{
-      status: string;
-      error: string | null;
+      ns_status: string;
+      wb_status: string | null;
+      wb_error: string | null;
       n_pairs: number | null;
       n_computed: number | null;
     }>(
-      `SELECT status, error, n_pairs, n_computed
-         FROM ops.walk_build WHERE feed_version = $1`,
-      [feedVersion],
+      `SELECT s.status  AS ns_status,
+              w.status  AS wb_status,
+              w.error   AS wb_error,
+              w.n_pairs,
+              w.n_computed
+         FROM ops.network_snapshot s
+         LEFT JOIN ops.walk_build w USING (snapshot_id)
+        WHERE s.snapshot_id = $1`,
+      [snapshotId],
     );
     const row = rows[0];
-    if (!row) throw new Error(`walk_build row vanished for feed ${feedVersion}`);
+    if (!row) throw new Error(`snapshot ${snapshotId} vanished`);
 
-    if (row.status === 'ok') {
-      log.info({ feedVersion, n_pairs: row.n_pairs, n_computed: row.n_computed }, 'walk build ok');
+    if (row.ns_status === 'ready' || row.ns_status === 'active') {
+      log.info({ snapshotId, n_pairs: row.n_pairs, n_computed: row.n_computed }, 'walk build ok');
       return;
     }
-    if (row.status === 'failed') {
-      throw new Error(`walk build failed: ${row.error ?? 'unknown error'}`);
+    if (row.ns_status === 'failed' || row.wb_status === 'failed') {
+      throw new Error(`walk build failed: ${row.wb_error ?? 'unknown error'}`);
     }
 
     const elapsed = Date.now() - started;
     if (elapsed - lastLog > 120_000) {
       log.info(
-        { feedVersion, status: row.status, elapsed_min: Math.round(elapsed / 60_000) },
+        {
+          snapshotId,
+          ns: row.ns_status,
+          wb: row.wb_status,
+          elapsed_min: Math.round(elapsed / 60_000),
+        },
         'walk build in progress',
       );
       lastLog = elapsed;
     }
-
     await new Promise((r) => setTimeout(r, 15_000));
   }
-
   throw new Error(`walk build timed out after ${timeoutMs} ms`);
+}
+
+export async function activateSnapshot(pg: Pool, snapshotId: number): Promise<void> {
+  await pg.query('SELECT ops.activate_snapshot($1)', [snapshotId]);
 }

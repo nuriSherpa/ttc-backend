@@ -18,8 +18,8 @@ set -euo pipefail
 
 SCHEMA_ROOT="${SCHEMA_ROOT:-/schema}"
 PGHOST="${PGHOST:-postgres}"
-PGUSER="${PGUSER:-ttc_admin}"
-PGDATABASE="${PGDATABASE:-ttc}"
+PGUSER="${PGUSER:-projectt_admin}"
+PGDATABASE="${PGDATABASE:-projectt}"
 
 psql_q() {
   psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -v ON_ERROR_STOP=1 "$@"
@@ -64,17 +64,29 @@ cmd_list() {
 cmd_reset() {
   if [[ "${1:-}" != "--confirm" ]]; then
     echo "reset is destructive. Pass --confirm to proceed." >&2
-    echo "This will DROP schemas: app, data, stats CASCADE." >&2
+    echo "This will DROP schemas: app, data, stats, net CASCADE." >&2
     exit 1
   fi
-  echo ">> dropping app, data, stats"
+  echo ">> dropping app, data, stats, net"
   psql_q <<'SQL'
 DROP SCHEMA IF EXISTS app   CASCADE;
 DROP SCHEMA IF EXISTS data  CASCADE;
 DROP SCHEMA IF EXISTS stats CASCADE;
+DROP SCHEMA IF EXISTS net   CASCADE;
 SQL
   echo "   done"
 }
+
+cmd_migrate() {
+  local folder="$SCHEMA_ROOT/migration"
+  [[ ! -d "$folder" ]] && { echo "no migration folder at $folder" >&2; exit 1; }
+
+  echo ">> applying migrations (bootstrap.applied_file tracks what has run)"
+  # Re-use bootstrap.sh's logic so we don't duplicate the marker handling.
+  TARGET=migration bash /tools/bootstrap.sh
+}
+
+
 
 cmd_version() {
   psql_q -c "SELECT version FROM ops.schema_version ORDER BY version;"
@@ -91,6 +103,7 @@ main() {
     apply-schema) cmd_apply_schema "$@" ;;
     list)         cmd_list ;;
     reset)        cmd_reset "$@" ;;
+    migrate)      cmd_migrate ;;
     version)      cmd_version ;;
     psql)         cmd_psql "$@" ;;
     help|*)       show_help ;;

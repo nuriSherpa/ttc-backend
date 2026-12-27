@@ -13,8 +13,8 @@
 set -euo pipefail
 
 PGHOST="${PGHOST:-postgres}"
-PGUSER="${PGUSER:-ttc_admin}"
-PGDATABASE="${PGDATABASE:-ttc}"
+PGUSER="${PGUSER:-projectt_admin}"
+PGDATABASE="${PGDATABASE:-projectt}"
 SCHEMA_ROOT="${SCHEMA_ROOT:-/schema}"
 
 psql_r()   { psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -tAc "$@"; }
@@ -34,7 +34,7 @@ for _ in $(seq 1 60); do
 done
 
 # ---------------------------------------------------------------------------
-# Wait for Postgres to finish its own init scripts (010_ttc_schema.sql).
+# Wait for Postgres to finish its own init scripts (010_core_schema.sql).
 # Prevents bootstrap running while schema is still being created.
 # ---------------------------------------------------------------------------
 printf 'bootstrap: waiting for init scripts'
@@ -141,17 +141,17 @@ if ! file_applied extensions 005_extensions.sql; then
   fi
 fi
 
-if ! file_applied transit 010_ttc_schema.sql; then
+if ! file_applied transit 010_core_schema.sql; then
   if table_exists ops.schema_version; then
     echo '  [transit] detected pre-existing'
-    mark_applied transit 010_ttc_schema.sql
+    mark_applied transit 010_core_schema.sql
   else
-    apply_sql transit "$SCHEMA_ROOT/010_ttc_schema.sql"
+    apply_sql transit "$SCHEMA_ROOT/010_core_schema.sql"
   fi
 fi
 
 if ! file_applied roles 020_roles.sh; then
-  if role_exists ttc_rt; then
+  if role_exists projectt_rt; then
     echo '  [roles] detected pre-existing'
     mark_applied roles 020_roles.sh
   else
@@ -192,6 +192,32 @@ target stats   "$SCHEMA_ROOT/stats"   stats.route_reliability
 target ops "$SCHEMA_ROOT/ops" ops.run_nightly
 target routing "$SCHEMA_ROOT/routing" ref.walk_pairs
 
+# ---------------------------------------------------------------------------
+# Migrations — must run AFTER all folder schemas, because they ALTER tables
+# created by the user/trip/data folders (e.g. app.trip constraints).
+#
+# Sentinel: `ref.trips.shape_id`. This column is added by migration v3 and
+# did not exist before. If it exists when the marker table has no `migration`
+# row, we assume the migration was applied manually and skip it. This is safer
+# than using `ops.agency` as sentinel because v2 also had ops.agency.
+# ---------------------------------------------------------------------------
+migration_v3_applied() {
+  [[ "$(psql_r "SELECT count(*) FROM information_schema.columns
+                WHERE table_schema = 'ref' AND table_name = 'trips'
+                  AND column_name = 'shape_id'")" == "1" ]]
+}
+
+if [[ -z "${TARGET:-}" || "${TARGET}" == "migration" ]] && [[ -d "$SCHEMA_ROOT/migration" ]]; then
+  if [[ "$(psql_r "SELECT count(*) FROM bootstrap.applied_file WHERE phase = 'migration'")" == "0" ]] \
+     && migration_v3_applied; then
+    echo '  [migration] detected pre-existing (ref.trips.shape_id) — marking as applied'
+    while IFS= read -r f; do
+      mark_applied migration "$(basename "$f")"
+    done < <(find "$SCHEMA_ROOT/migration" -maxdepth 1 -type f -name '*.sql' | sort)
+  else
+    apply_folder migration "$SCHEMA_ROOT/migration" ""
+  fi
+fi
 
 echo
 echo 'bootstrap: done'

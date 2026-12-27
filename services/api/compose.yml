@@ -3,14 +3,23 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ttc-api-gateway:latest
-    container_name: ttc-api-gateway
+    image: projectt-api-gateway:latest
+    container_name: projectt-api-gateway
     restart: unless-stopped
+
     ports:
-      - '3000:3000' # Publicly exposed
-      - '50051:50051' # gRPC port for internal communication with router
+      - '3000:3000'
+      - '50051:50051'
+
+    env_file:
+      - .env
+
     environment:
-      - PORT=3000
-      - RAPTOR_GRPC_URL=router:50051
+      PORT: 3000
+      RAPTOR_GRPC_URL: router:50051
+      REDIS_HOST: projectt-redis
+      REDIS_PORT: 6379
+
     depends_on:
       - router
+      - redis

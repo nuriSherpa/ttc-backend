@@ -31,7 +31,7 @@
 -- Per-user isolation: one user's failure (constraint, lock, whatever) is
 -- caught, warned, and counted; the rest of the batch proceeds.
 --
--- SECURITY DEFINER: the maintainer may connect as ttc_worker, which is
+-- SECURITY DEFINER: the maintainer may connect as projectt_worker, which is
 -- subject to RLS on user_preferences / walk_observation. SECURITY DEFINER
 -- (owned by the migration role) bypasses RLS so the UPDATE is never
 -- silently filtered to zero rows.
@@ -149,12 +149,12 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION app.calibrate_walks(numeric, integer, integer) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.calibrate_walks(numeric, integer, integer) TO ttc_worker;
+GRANT EXECUTE ON FUNCTION app.calibrate_walks(numeric, integer, integer) TO projectt_worker;
 
 DO $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ttc_admin') THEN
-    GRANT EXECUTE ON FUNCTION app.calibrate_walks(numeric, integer, integer) TO ttc_admin;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'projectt_admin') THEN
+    GRANT EXECUTE ON FUNCTION app.calibrate_walks(numeric, integer, integer) TO projectt_admin;
   END IF;
 END $$;
 

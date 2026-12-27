@@ -13,6 +13,19 @@ message PlanRequest {
   double dest_lat = 3;
   double dest_lon = 4;
   string depart_at = 5;
+
+  string arrive_at = 6;
+  string user_id = 7;
+  string preset = 8;
+  bool   wheelchair_accessible = 9;
+  bool   avoid_stairs = 10;
+  optional int32 max_walk_m = 11;
+  optional int32 max_transfers = 12;
+  bool   prefer_subway = 13;
+  string transfer_sensitivity = 14;
+  bool   avoid_crowding = 15;
+  bool   minimize_wait = 16;
+  map<string, string> packs = 17;
 }
 
 message PlanResponse {

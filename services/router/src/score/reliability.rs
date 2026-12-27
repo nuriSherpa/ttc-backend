@@ -3,6 +3,8 @@
 //! Lookup is fuzzy: exact (route, day, hour) first, then ±1h, ±2h,
 //! then any hour for that (route, day) combo. This handles sparse
 //! tables where only certain hours are populated.
+//!
+//! Detours are scored separately in `score/detour.rs`.
 
 use crate::graph::reliability::ReliabilityCache;
 use crate::journey::types::{JourneyResponse, ResponseLeg};

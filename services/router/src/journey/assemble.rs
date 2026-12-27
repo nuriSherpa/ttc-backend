@@ -12,6 +12,10 @@ use crate::raptor::raptor::{Journey, JourneyLeg, LegKind};
 
 use super::types::*;
 
+/// route_id used for replacement shuttle buses. Frontend / handlers can
+/// recognise shuttle legs by this id.
+pub const SHUTTLE_ROUTE_ID: &str = "SHUTTLE";
+
 pub fn assemble(
     graph: &Graph,
     journey: &Journey,
@@ -29,10 +33,24 @@ pub fn assemble(
     let mut out_legs: Vec<ResponseLeg> = Vec::with_capacity(journey.legs.len() + 2);
     let mut totals = Totals::default();
 
+    // Seconds the first walk can start later and still catch the first vehicle.
+    let first_shift: u32 = if SHIFT_ORIGIN_WALK
+        && journey
+            .legs
+            .first()
+            .zip(journey.legs.get(1))
+            .map_or(false, |(a, n)| a.kind == LegKind::OriginWalk && n.depart_s > a.arrive_s)
+    {
+        journey.leave_in_s
+    } else {
+        0
+    };
+
     for i in 0..journey.legs.len() {
+        let origin_shift = if i == 0 { first_shift } else { 0 };
         let leg = &journey.legs[i];
 
-        let response_leg = convert_leg(
+        let mut response_leg = convert_leg(
             graph,
             leg,
             depart_at,
@@ -41,6 +59,12 @@ pub fn assemble(
             origin_candidate,
             dest_candidate,
         );
+        if origin_shift > 0 {
+            if let ResponseLeg::Walk(w) = &mut response_leg {
+                w.depart_at = w.depart_at + Duration::seconds(origin_shift as i64);
+                w.arrive_at = w.arrive_at + Duration::seconds(origin_shift as i64);
+            }
+        }
         accumulate(&mut totals, &response_leg);
         out_legs.push(response_leg);
 
@@ -48,7 +72,19 @@ pub fn assemble(
             let next = &journey.legs[i + 1];
             let gap = next.depart_s.saturating_sub(leg.arrive_s);
             if gap > 0 {
-                let wait = build_wait(graph, leg.to_stop, leg.arrive_s, next, depart_at);
+                let leave_in_s = if leg.kind == LegKind::OriginWalk && origin_shift == 0 {
+                    journey.leave_in_s
+                } else {
+                    0
+                };
+                let wait = build_wait(
+                    graph,
+                    leg.to_stop,
+                    leg.arrive_s + origin_shift,
+                    next,
+                    depart_at,
+                    leave_in_s,
+                );
                 totals.total_wait_seconds += wait.duration_s;
                 out_legs.push(ResponseLeg::Wait(wait));
             }
@@ -58,14 +94,14 @@ pub fn assemble(
     let real_transfers = journey
         .legs
         .iter()
-        .filter(|l| l.kind == LegKind::Transit)
+        .filter(|l| matches!(l.kind, LegKind::Transit | LegKind::Shuttle))
         .count()
         .saturating_sub(1) as u8;
 
     let actual_depart_at = journey
         .legs
         .first()
-        .map(|l| depart_at + Duration::seconds(l.depart_s as i64))
+        .map(|l| depart_at + Duration::seconds(l.depart_s as i64 + first_shift as i64))
         .unwrap_or(depart_at);
 
     // SPEED: pre-allocate for the average route (~1024 pts)
@@ -87,6 +123,7 @@ pub fn assemble(
     }
 
     JourneyResponse {
+        lead_s: journey.leave_in_s,
         legs: out_legs,
         depart_at: actual_depart_at,
         arrive_at: depart_at + Duration::seconds(journey.arrive_s as i64),
@@ -99,8 +136,12 @@ pub fn assemble(
         real_transfers,
         waypoint_arrivals: vec![],
         geometry,
+        warnings: vec![],
     }
 }
+
+/// false = old behaviour (walk starts now, slack hidden inside the wait's timestamps).
+const SHIFT_ORIGIN_WALK: bool = true;
 
 #[derive(Default)]
 struct Totals {
@@ -136,9 +177,9 @@ fn convert_leg(
     dest_candidate: Option<&Candidate>,
 ) -> ResponseLeg {
     match leg.kind {
-                LegKind::OriginWalk => {
+        LegKind::OriginWalk => {
             let (walk_m, straight_m, detour, breakdown, shape) =
-                walk_facts(origin_candidate, 0.0);                                  // <-- 5 items now
+                walk_facts(origin_candidate, 0.0);
             let to_stop = &graph.stops[leg.to_stop as usize];
 
             ResponseLeg::Walk(WalkLeg {
@@ -148,28 +189,28 @@ fn convert_leg(
                     lon: origin.lon,
                     label: "Origin".into(),
                     stop_id: None,
-                },                                                                  // <-- ONLY Location fields here
+                },
                 to: Location {
                     lat: to_stop.lat,
                     lon: to_stop.lon,
                     label: to_stop.name.clone(),
                     stop_id: Some(to_stop.stop_id.clone()),
-                },                                                                  // <-- ONLY Location fields here
+                },
                 depart_at: depart_at + Duration::seconds(leg.depart_s as i64),
                 arrive_at: depart_at + Duration::seconds(leg.arrive_s as i64),
                 duration_s: leg.arrive_s.saturating_sub(leg.depart_s),
                 distance_m: walk_m,
                 distance_m_straight: straight_m,
                 detour_factor: detour,
-                breakdown,                                                          // <-- OUTER WalkLeg fields
-                shape,                                                              // <-- OUTER WalkLeg fields
+                breakdown,
+                shape,
                 flags: None,
                 unreliable_pct: None,
             })
         }
-                LegKind::DestWalk => {
+        LegKind::DestWalk => {
             let (walk_m, straight_m, detour, breakdown, shape) =
-                walk_facts(dest_candidate, 0.0);                                    // <-- 5 items now
+                walk_facts(dest_candidate, 0.0);
             let from_stop = &graph.stops[leg.from_stop as usize];
 
             ResponseLeg::Walk(WalkLeg {
@@ -204,15 +245,28 @@ fn convert_leg(
             let to_stop = &graph.stops[leg.to_stop as usize];
             let straight_m = haversine_m(from_stop.lat, from_stop.lon, to_stop.lat, to_stop.lon);
 
-            let meta = lookup_walk_meta(graph, leg.from_stop, leg.to_stop);
+            // In-station transfers are timed by the pathway graph. The walker's street route
+            // between two platforms is not how riders move, so it must not supply the
+            // distance, drawn line or "detour" flag shown next to that time.
+            let in_station = lookup_is_station(graph, leg.from_stop, leg.to_stop);
+            let meta = if in_station {
+                None
+            } else {
+                lookup_walk_meta(graph, leg.from_stop, leg.to_stop)
+            };
 
             let walk_m = meta
                 .map(|m| m.distance_m as f64)
                 .or_else(|| lookup_transfer_m(graph, leg.from_stop, leg.to_stop))
                 .unwrap_or(straight_m * 1.30);
+            let walk_m = if in_station { straight_m * 1.30 } else { walk_m };
             let detour = if straight_m > 0.0 { walk_m / straight_m } else { 1.0 };
 
-            let shape = lookup_walk_shape(graph, leg.from_stop, leg.to_stop);
+            // GTFS describes station connectivity and travel time. A chord
+            // between platforms is not a mapped outdoor pedestrian route.
+            let shape = lookup_walk_shape(graph, leg.from_stop, leg.to_stop).or_else(|| {
+                in_station.then(|| vec![[from_stop.lat, from_stop.lon], [to_stop.lat, to_stop.lon]])
+            });
             let flags = meta.map(|m| m.flags.clone()).filter(|v| !v.is_empty());
             let unreliable_pct = meta.map(|m| m.unreliable_pct).filter(|&p| p > 0.0);
 
@@ -243,7 +297,7 @@ fn convert_leg(
             })
         }
 
-                LegKind::Transit => {
+        LegKind::Transit => {
             let trip_idx = leg
                 .trip_idx
                 .expect("Transit leg must have trip_idx (invariant of reconstruct)");
@@ -270,6 +324,11 @@ fn convert_leg(
                     text_color: route.text_color.clone().unwrap_or_else(|| "#ffffff".into()),
                     route_type: route.route_type,
                 },
+                live: leg.live,
+                delay_s: leg.delay_s,
+                wheelchair: trip.wheelchair_accessible,
+                pattern_id: Some(graph.patterns[trip.pattern_idx as usize].pattern_id.clone()),
+                next: Vec::new(),
                 trip_id: trip.trip_id.clone(),
                 headsign,
                 from_stop: stop_to_info(from_stop),
@@ -278,9 +337,84 @@ fn convert_leg(
                 arrive_at: depart_at + Duration::seconds(leg.arrive_s as i64),
                 duration_s: leg.arrive_s.saturating_sub(leg.depart_s),
                 intermediate_stops: intermediate,
-                shape: slice_transit_shape(graph, trip_idx, leg.from_stop, leg.to_stop),
+                shape: slice_transit_shape(graph, trip_idx, leg.from_stop, leg.to_stop).or_else(|| {
+                    tracing::warn!(trip = %trip.trip_id, "no shape slice; falling back to stop-to-stop");
+                    Some(vec![[from_stop.lat, from_stop.lon], [to_stop.lat, to_stop.lon]])
+                }),
                 occupancy: None,
                 reliability_pct: None,
+                alerts: vec![],
+            })
+        }
+
+        // Produced only by raptor::plan(); your handler builds its own
+        // walk-only journey, but the match must still be exhaustive.
+        LegKind::DirectWalk => ResponseLeg::Walk(WalkLeg {
+            walk_kind: WalkKind::Destination,
+            from: Location {
+                lat: origin.lat,
+                lon: origin.lon,
+                label: "Origin".into(),
+                stop_id: None,
+            },
+            to: Location {
+                lat: destination.lat,
+                lon: destination.lon,
+                label: "Destination".into(),
+                stop_id: None,
+            },
+            depart_at: depart_at + Duration::seconds(leg.depart_s as i64),
+            arrive_at: depart_at + Duration::seconds(leg.arrive_s as i64),
+            duration_s: leg.arrive_s.saturating_sub(leg.depart_s),
+            distance_m: leg.walk_m,
+            distance_m_straight: haversine_m(
+                origin.lat,
+                origin.lon,
+                destination.lat,
+                destination.lon,
+            ),
+            detour_factor: 1.30,
+            breakdown: None,
+            shape: None,
+            flags: None,
+            unreliable_pct: None,
+        }),
+
+        // Replacement shuttle bus. Emitted as a normal transit leg with a
+        // synthetic route so the frontend needs no new leg type.
+        LegKind::Shuttle => {
+            let from_stop = &graph.stops[leg.from_stop as usize];
+            let to_stop = &graph.stops[leg.to_stop as usize];
+
+            ResponseLeg::Transit(TransitLeg {
+                route: RouteInfo {
+                    route_id: SHUTTLE_ROUTE_ID.into(),
+                    short_name: "Shuttle".into(),
+                    long_name: "Replacement shuttle bus (estimated times)".into(),
+                    color: "#8a8a8a".into(),
+                    text_color: "#ffffff".into(),
+                    route_type: 3,
+                },
+                live: false,
+                delay_s: 0,
+                wheelchair: None,
+                pattern_id: None,
+                next: Vec::new(),
+                trip_id: "shuttle".into(),
+                headsign: format!("Shuttle to {}", to_stop.name),
+                from_stop: stop_to_info(from_stop),
+                to_stop: stop_to_info(to_stop),
+                depart_at: depart_at + Duration::seconds(leg.depart_s as i64),
+                arrive_at: depart_at + Duration::seconds(leg.arrive_s as i64),
+                duration_s: leg.arrive_s.saturating_sub(leg.depart_s),
+                intermediate_stops: Vec::new(),
+                shape: Some(vec![
+                    [from_stop.lat, from_stop.lon],
+                    [to_stop.lat, to_stop.lon],
+                ]),
+                occupancy: None,
+                reliability_pct: None,
+                alerts: vec![],
             })
         }
     }
@@ -308,40 +442,70 @@ fn build_wait(
     prev_arrive_s: u32,
     next: &JourneyLeg,
     depart_at: DateTime<Utc>,
+    leave_in_s: u32,
 ) -> WaitLeg {
     let stop = &graph.stops[at_stop_idx as usize];
     let wait_start = depart_at + Duration::seconds(prev_arrive_s as i64);
     let wait_end = depart_at + Duration::seconds(next.depart_s as i64);
 
-    let reason = if next.kind == LegKind::Transit {
-        if let Some(tidx) = next.trip_idx {
-            let trip = &graph.trips[tidx as usize];
-            let route = &graph.routes[trip.route_idx as usize];
-            let short = route.short_name.as_deref().unwrap_or(&route.route_id);
-            let headsign = trip.headsign.as_deref().unwrap_or("");
-            let local = wait_end.with_timezone(&Toronto);
-            if headsign.is_empty() {
-                format!("Next {} departs at {}", short, local.format("%H:%M"))
+    let mut reason = match next.kind {
+        LegKind::Transit => {
+            if let Some(tidx) = next.trip_idx {
+                let trip = &graph.trips[tidx as usize];
+                let route = &graph.routes[trip.route_idx as usize];
+                let short = route.short_name.as_deref().unwrap_or(&route.route_id);
+                let headsign = trip.headsign.as_deref().unwrap_or("");
+                let local = wait_end.with_timezone(&Toronto);
+                let live_tag = if next.live {
+                    match next.delay_s {
+                        d if d >= 60 => format!(" (live, {} min late)", (d + 30) / 60),
+                        d if d <= -60 => format!(" (live, {} min early)", (-d + 30) / 60),
+                        _ => " (live, on time)".to_string(),
+                    }
+                } else {
+                    " (scheduled)".to_string()
+                };
+                if headsign.is_empty() {
+                    format!("Next {} departs at {}{}", short, local.format("%H:%M"), live_tag)
+                } else {
+                    format!(
+                        "Next {} {} departs at {}{}",
+                        short,
+                        headsign,
+                        local.format("%H:%M"),
+                        live_tag
+                    )
+                }
             } else {
-                format!(
-                    "Next {} {} departs at {}",
-                    short,
-                    headsign,
-                    local.format("%H:%M")
-                )
+                "Wait for connection".into()
             }
-        } else {
-            "Wait for connection".into()
         }
-    } else {
-        "Wait".into()
+        LegKind::Shuttle => "Wait for the replacement shuttle bus (timing estimated)".into(),
+        _ => "Wait".into(),
     };
+
+    // At the origin the wait is avoidable: tell the user when they can leave.
+    if leave_in_s >= 60 {
+        reason.push_str(&format!(
+            ". You can leave about {} min later and still catch it",
+            (leave_in_s + 30) / 60
+        ));
+    }
 
     WaitLeg {
         at: stop_to_info(stop),
         depart_at: wait_start,
         arrive_at: wait_end,
-        duration_s: next.depart_s.saturating_sub(prev_arrive_s),
+        // FIX: only the time actually spent standing at the stop counts as
+        // waiting. The "leave about N min later" slack is time the user can
+        // spend at home, not at the stop. Without this subtraction the
+        // near-stop journey looks like it waits 190 s longer than the
+        // far-stop journey, so the scorer picks the far stop to "save" wait
+        // time — while making the user walk further for the same bus.
+        duration_s: next
+            .depart_s
+            .saturating_sub(prev_arrive_s)
+            .saturating_sub(leave_in_s),
         reason,
     }
 }
@@ -402,6 +566,14 @@ fn lookup_transfer_m(graph: &Graph, from_stop: u32, to_stop: u32) -> Option<f64>
         .iter()
         .find(|e| e.to == to_stop)
         .map(|e| e.base_m as f64)
+}
+
+fn lookup_is_station(graph: &Graph, from_stop: u32, to_stop: u32) -> bool {
+    graph
+        .transfer_table
+        .from
+        .get(from_stop as usize)
+        .map_or(false, |v| v.iter().any(|e| e.to == to_stop && e.is_station))
 }
 
 fn lookup_walk_shape(graph: &Graph, from_stop: u32, to_stop: u32) -> Option<Vec<[f64; 2]>> {

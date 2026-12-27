@@ -12,27 +12,91 @@ const { transit_realtime } = GtfsRealtimeBindings as unknown as {
   transit_realtime: typeof import('gtfs-realtime-bindings').transit_realtime;
 };
 
-type Input = { kind: 'vehicles' | 'trips' | 'alerts'; bytes: Uint8Array };
+type Input = {
+  kind: 'vehicles' | 'trips' | 'alerts';
+  bytes: Uint8Array;
+};
 
 function toDate(seconds: number | Long | null | undefined): Date | null {
   if (seconds == null) return null;
+
   const n = typeof seconds === 'number' ? seconds : Number(seconds);
+
   if (!Number.isFinite(n) || n <= 0) return null;
+
   return new Date(n * 1000);
+}
+
+function validateFeed(feed: any, kind: Input['kind']): void {
+  if (!feed || !feed.header) {
+    throw new Error(`${kind}: missing GTFS-Realtime feed header`);
+  }
+
+  if (
+    typeof feed.header.gtfsRealtimeVersion !== 'string' ||
+    !feed.header.gtfsRealtimeVersion.trim()
+  ) {
+    throw new Error(`${kind}: missing GTFS-Realtime version`);
+  }
+
+  // GTFS-Realtime Incrementality:
+  // FULL_DATASET = 0
+  // DIFFERENTIAL = 1
+  //
+  // A differential feed cannot be used as a complete database snapshot.
+  const incrementality = feed.header.incrementality ?? 0;
+
+  if (incrementality !== 0) {
+    throw new Error(`${kind}: differential GTFS-Realtime feed rejected; expected FULL_DATASET`);
+  }
+
+  if (!Array.isArray(feed.entity)) {
+    throw new Error(`${kind}: invalid or missing feed entity array`);
+  }
+
+  if (kind !== 'alerts') return;
+
+  const seen = new Set<string>();
+
+  for (const entity of feed.entity) {
+    if (!entity || typeof entity.id !== 'string' || !entity.id.trim()) {
+      throw new Error('alerts: entity with missing or invalid ID');
+    }
+
+    if (entity.isDeleted === true) {
+      throw new Error(`alerts: deleted entity ${entity.id} found in FULL_DATASET feed`);
+    }
+
+    if (!entity.alert) {
+      throw new Error(`alerts: entity ${entity.id} has no alert payload`);
+    }
+
+    if (seen.has(entity.id)) {
+      throw new Error(`alerts: duplicate alert ID ${entity.id}`);
+    }
+
+    seen.add(entity.id);
+  }
 }
 
 function pickTranslation(t: any): string | null {
   if (!t?.translation?.length) return null;
+
   const en = t.translation.find((x: any) => x.language === 'en' || !x.language);
+
   const chosen = en ?? t.translation[0];
+
   return chosen?.text ?? null;
 }
 
 function decodeVehicles(feed: any): ParsedVehicle[] {
   const out: ParsedVehicle[] = [];
+
   for (const entity of feed.entity ?? []) {
     const v = entity.vehicle;
+
     if (!v) continue;
+
     out.push({
       vehicle_id: v.vehicle?.id ?? entity.id,
       trip_id: v.trip?.tripId ?? null,
@@ -44,28 +108,38 @@ function decodeVehicles(feed: any): ParsedVehicle[] {
       lon: v.position?.longitude ?? null,
       bearing: v.position?.bearing ?? null,
       speed_mps: v.position?.speed ?? null,
-      current_stop_id: v.stopId ?? null,
-      current_stop_sequence: v.currentStopSequence ?? null,
+      current_stop_id: v.stopId || null, // unsent reads as ""
+      // An unsent field reads as 0 from the prototype, so test whether the feed sent it.
+      current_stop_sequence: Object.prototype.hasOwnProperty.call(v, 'currentStopSequence')
+        ? v.currentStopSequence
+        : null,
       current_status: v.currentStatus ?? null,
-      occupancy: v.occupancyStatus ?? null,
+      occupancy: Object.prototype.hasOwnProperty.call(v, 'occupancyStatus')
+        ? v.occupancyStatus
+        : null,
       vehicle_ts: toDate(v.timestamp),
+      vehicle_label: v.vehicle?.label ?? null,
+      start_date: v.trip?.startDate ?? null,
+      congestion_level: v.congestionLevel ?? null,
     });
   }
+
   return out;
 }
 
 function decodeTrips(feed: any): ParsedTrip[] {
-  // TTC can emit multiple entities with the same trip_id (SCHEDULED + NEW).
-  // Keep only the best one per trip_id.
   const byTripId = new Map<string, ParsedTrip>();
 
   for (const entity of feed.entity ?? []) {
     const tu = entity.tripUpdate;
+
     if (!tu?.trip?.tripId) continue;
 
     const stops: ParsedTripStop[] = [];
+
     for (const stu of tu.stopTimeUpdate ?? []) {
       if (stu.stopSequence == null || !stu.stopId) continue;
+
       stops.push({
         stop_sequence: stu.stopSequence,
         stop_id: stu.stopId,
@@ -88,14 +162,14 @@ function decodeTrips(feed: any): ParsedTrip[] {
     };
 
     const existing = byTripId.get(candidate.trip_id);
+
     if (!existing) {
       byTripId.set(candidate.trip_id, candidate);
       continue;
     }
 
-    // Prefer SCHEDULED (0) over NEW/ADDED (1, 7).
-    // If both are the same, prefer the one with more stops.
     const isScheduled = (r: number | null) => r === 0;
+
     if (
       isScheduled(candidate.schedule_relationship) &&
       !isScheduled(existing.schedule_relationship)
@@ -105,7 +179,7 @@ function decodeTrips(feed: any): ParsedTrip[] {
       isScheduled(existing.schedule_relationship) &&
       !isScheduled(candidate.schedule_relationship)
     ) {
-      // keep existing
+      // Keep existing scheduled trip.
     } else if (candidate.stops.length > existing.stops.length) {
       byTripId.set(candidate.trip_id, candidate);
     }
@@ -116,13 +190,18 @@ function decodeTrips(feed: any): ParsedTrip[] {
 
 function decodeAlerts(feed: any): ParsedAlert[] {
   const out: ParsedAlert[] = [];
+
   for (const entity of feed.entity ?? []) {
     const a = entity.alert;
-    if (!a) continue;
 
-    // Deduplicate informed_entity by composite key
+    // validateFeed() already guarantees these fields.
+    if (!a) {
+      throw new Error(`alerts: missing payload for ${entity.id}`);
+    }
+
     const seen = new Set<string>();
     const entities: ParsedAlert['informed_entities'] = [];
+
     for (const ie of a.informedEntity ?? []) {
       const key = [
         ie.agencyId ?? '',
@@ -132,13 +211,18 @@ function decodeAlerts(feed: any): ParsedAlert[] {
         ie.trip?.tripId ?? '',
         ie.stopId ?? '',
       ].join('|');
+
       if (seen.has(key)) continue;
+
       seen.add(key);
+
       entities.push({
         agency_id: ie.agencyId ?? null,
         route_id: ie.routeId ?? null,
-        route_type: ie.routeType ?? null,
-        direction_id: ie.directionId ?? null,
+        route_type: Object.prototype.hasOwnProperty.call(ie, 'routeType') ? ie.routeType : null,
+        direction_id: Object.prototype.hasOwnProperty.call(ie, 'directionId')
+          ? ie.directionId
+          : null,
         trip_id: ie.trip?.tripId ?? null,
         stop_id: ie.stopId ?? null,
       });
@@ -163,26 +247,48 @@ function decodeAlerts(feed: any): ParsedAlert[] {
       informed_entities: entities,
     });
   }
+
   return out;
 }
 
 parentPort?.on('message', (input: Input) => {
   try {
     const feed = transit_realtime.FeedMessage.decode(input.bytes);
+
+    validateFeed(feed, input.kind);
+
+    // ← NEW: surface the feed's own header timestamp so cycle.ts can
+    //   detect frozen feeds (TTC's alerts endpoint is known to freeze while
+    //   still returning HTTP 200 with valid-looking entities).
+    const headerDate = toDate(feed.header.timestamp);
+    const headerTsMs = headerDate ? headerDate.getTime() : null;
+
     let entities: DecodedFeed['entities'];
+
     switch (input.kind) {
       case 'vehicles':
         entities = decodeVehicles(feed);
         break;
+
       case 'trips':
         entities = decodeTrips(feed);
         break;
+
       case 'alerts':
         entities = decodeAlerts(feed);
         break;
     }
-    parentPort!.postMessage({ ok: true, kind: input.kind, entities });
+
+    parentPort!.postMessage({
+      ok: true,
+      kind: input.kind,
+      entities,
+      header_ts_ms: headerTsMs, // ← NEW
+    });
   } catch (err) {
-    parentPort!.postMessage({ ok: false, error: String((err as Error).message) });
+    parentPort!.postMessage({
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 });

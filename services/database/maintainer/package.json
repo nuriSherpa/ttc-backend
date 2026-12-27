@@ -10,14 +10,20 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/main.js",
     "dev": "node --watch --loader tsx src/main.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
+    "adm-zip": "^0.6.1",
+    "csv-parse": "^7.0.3",
+    "csv-stringify": "^6.9.0",
+    "h3-js": "^4.5.0",
     "ioredis": "^5.4.0",
     "pg": "^8.13.0",
     "zod": "^3.23.0"
   },
   "devDependencies": {
+    "@types/adm-zip": "^0.5.8",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.11.0",
     "tsx": "^4.19.0",

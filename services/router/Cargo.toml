@@ -1,5 +1,5 @@
 [package]
-name = "ttc-router"
+name = "projectt-router"
 version = "0.1.0"
 edition = "2021"
 
@@ -25,6 +25,7 @@ tonic = "0.11"
 prost = "0.12"
 tokio-stream = "0.1"
 rayon = "1"
+flate2 = "1"
 rustc-hash = "2"
 rstar = "0.12"
 
@@ -32,10 +33,11 @@ rstar = "0.12"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+
+# Opt in only where a panic may terminate the entire router process.
+[profile.release-abort]
+inherits = "release"
 panic = "abort"
-
-
-
 
 [build-dependencies]
 tonic-build = "0.11"

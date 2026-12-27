@@ -10,33 +10,65 @@ use tracing::info;
 
 use super::types::*;
 
+/// Service days loaded from today onward, at startup and on every refresh.
+const GRAPH_HORIZON_DAYS: i32 = 8;
+/// true: also load yesterday, for trips that run past midnight.
+const LOAD_YESTERDAY: bool = true;
+
 pub struct LoadOptions {
     pub horizon_days: i32,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        Self { horizon_days: 7 }
+        Self { horizon_days: GRAPH_HORIZON_DAYS }
     }
 }
 
-pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
+/// Changes whenever anything the graph is built from changes.
+pub async fn refresh_key<'e, E: sqlx::PgExecutor<'e>>(db: E) -> anyhow::Result<String> {
+    sqlx::query_scalar(
+        r#"SELECT concat_ws('|', a.snapshot_id, a.activated_at, s.network_version,
+             s.router_version, ops.today(), w.status, w.finished_at,
+             (SELECT string_agg(table_name || ':' || revision, ',' ORDER BY table_name)
+                FROM ops.data_revision))
+           FROM ops.active_snapshot a
+           JOIN ops.network_snapshot s USING (snapshot_id)
+           LEFT JOIN ops.walk_build w USING (snapshot_id)
+           WHERE a.singleton"#,
+    )
+    .fetch_one(db)
+    .await
+    .context("reading refresh key")
+}
+
+pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<(Graph, String)> {
     let started = Instant::now();
     info!(horizon_days = opts.horizon_days, "graph load starting");
 
-    // 1. Feed version
-    let feed_version: Option<String> = sqlx::query_scalar("SELECT ops.active_version()")
-        .fetch_one(pg)
-        .await
-        .context("fetching active feed version")?;
-    let feed_version = feed_version.context("no active feed version")?;
+    let mut tx = pg.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let key = refresh_key(&mut *tx).await?;
+
+    // 1. Active snapshot: network_version stands in for the old feed_version
+    let (snapshot_id, router_version, feed_version): (i64, String, String) = sqlx::query_as(
+        "SELECT s.snapshot_id, s.router_version, s.network_version \
+         FROM ops.active_snapshot a \
+         JOIN ops.network_snapshot s USING (snapshot_id) \
+         WHERE a.singleton",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .context("reading active snapshot")?;
 
     // 2. Stops
     let rows = sqlx::query(
         "SELECT stop_id, stop_name, stop_lat, stop_lon, wheelchair_boarding, parent_station \
-         FROM ref.stop_points ORDER BY stop_id",
+         FROM ref.stop_points WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) ORDER BY stop_id",
     )
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
     .context("loading ref.stop_points")?;
 
@@ -59,14 +91,13 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
 
     // 3. Routes
     let rows = sqlx::query(
-        "SELECT route_id, route_short_name, route_long_name, route_type, \
-                route_color, route_text_color \
-         FROM core.routes WHERE feed_version = $1 ORDER BY route_id",
+        "SELECT route_id, short_name AS route_short_name, long_name AS route_long_name, \
+                route_type, color AS route_color, text_color AS route_text_color \
+         FROM ref.routes WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) ORDER BY route_id",
     )
-    .bind(&feed_version)
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
-    .context("loading core.routes")?;
+    .context("loading ref.routes")?;
 
     let mut routes = Vec::with_capacity(rows.len());
     let mut route_idx_by_id: HashMap<String, u32> = HashMap::with_capacity(rows.len());
@@ -88,9 +119,9 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     // 4. Patterns
     let rows = sqlx::query(
         "SELECT pattern_id, route_id, direction_id, headsign, n_stops \
-         FROM ref.patterns ORDER BY pattern_id",
+         FROM ref.patterns WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) ORDER BY pattern_id",
     )
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
     .context("loading ref.patterns")?;
 
@@ -114,12 +145,18 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     }
     info!(count = patterns.len(), "loaded patterns");
 
-    // 5. Trips
+    // 5. Trips (+ wheelchair_accessible from core.trips)
+    //
+    // If this query fails at startup with "column wheelchair_accessible does
+    // not exist", replace the `ct.wheelchair_accessible::smallint` expression
+    // with `NULL::smallint` to boot without trip-level accessibility.
     let rows = sqlx::query(
-        "SELECT trip_id, route_id, direction_id, headsign, pattern_id, n_stops \
-         FROM ref.trips ORDER BY trip_id",
+        "SELECT t.trip_id, t.route_id, t.direction_id, t.headsign, t.pattern_id, t.n_stops, \
+                t.wheelchair_accessible::smallint AS wheelchair_accessible \
+         FROM ref.trips t \
+         WHERE t.source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) ORDER BY t.trip_id",
     )
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
     .context("loading ref.trips")?;
 
@@ -144,6 +181,7 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
             headsign: row.get("headsign"),
             pattern_idx,
             n_stops: row.get::<i32, _>("n_stops") as u32,
+            wheelchair_accessible: row.get("wheelchair_accessible"),
         });
     }
     info!(count = trips.len(), "loaded trips");
@@ -151,9 +189,9 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     // 6. Trip stops — flat Vec + per-trip ranges
     let rows = sqlx::query(
         "SELECT trip_id, stop_sequence, stop_id, departure_s, boardable \
-         FROM ref.trip_stops ORDER BY trip_id, ordinal",
+         FROM ref.trip_stops WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) ORDER BY trip_id, ordinal",
     )
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
     .context("loading ref.trip_stops")?;
 
@@ -195,11 +233,14 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     info!(count = trip_stops_flat.len(), "loaded trip stops");
 
     // 7. Pattern stops — flat + ranges
+    //
+    // NOTE: dist_m is still loaded (PatternStop requires it) but shape slicing
+    // no longer uses it; stops are snapped to shapes by geometry for every agency.
     let rows = sqlx::query(
         "SELECT pattern_id, stop_id, dist_m \
-         FROM ref.pattern_stops ORDER BY pattern_id, ordinal",
+         FROM ref.pattern_stops WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) ORDER BY pattern_id, ordinal",
     )
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
     .context("loading ref.pattern_stops")?;
 
@@ -253,11 +294,12 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
         "SELECT trip_id, ordinal, stop_sequence, stop_id, departs_at, service_date, \
        route_id, pattern_id, boardable
         FROM ref.departures
-        WHERE service_date BETWEEN ops.today() AND ops.today() + ($1 - 1)
+        WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) AND service_date BETWEEN ops.today() - $2 AND ops.today() + ($1 - 1)
         ORDER BY stop_id, service_date, departs_at",
     )
     .bind(opts.horizon_days)
-    .fetch(pg);
+    .bind(i32::from(LOAD_YESTERDAY))
+    .fetch(&mut *tx);
 
     while let Some(row) = stream.try_next().await.context("streaming ref.departures")? {
         let trip_id: String = row.get("trip_id");
@@ -308,6 +350,7 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
             info!(processed, "departures streaming");
         }
     }
+    drop(stream);
     if let Some(prev) = current_key {
         let end = departures_flat.len() as u32;
         departures_range.insert(prev, (current_start, end - current_start));
@@ -315,6 +358,18 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
 
     departures_flat.shrink_to_fit();
     departures_range.shrink_to_fit();
+    let lines = crate::raptor::scan::Lines::build(
+        stops.len(),
+        &departures_flat,
+        &departures_range,
+        &trip_stops_flat,
+        &trip_stops_range,
+    );
+
+    let index_started = Instant::now();
+    let pattern_index =
+        super::pattern_index::PatternIndex::build(&departures_flat, &departures_range);
+    info!(elapsed_ms = index_started.elapsed().as_millis() as u64, "built pattern index");
 
     info!(
         count = departures_flat.len(),
@@ -326,9 +381,9 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     let rows = sqlx::query(
         "SELECT stop_id, station_id, stop_name, location_type, \
                 stop_lat, stop_lon, wheelchair_boarding \
-         FROM ref.station_nodes ORDER BY stop_id",
+         FROM ref.station_nodes WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton) ORDER BY stop_id",
     )
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
     .context("loading ref.station_nodes")?;
 
@@ -350,12 +405,43 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     }
     info!(count = station_nodes.len(), "loaded station nodes");
 
+    // ──────────────────────────────────────────────────────────────
+    // 9b. GTFS says wheelchair_boarding 0/NULL on a platform means
+    //     "inherit from the parent station". Resolve that here so the
+    //     accessibility checks see the real value.
+    // ──────────────────────────────────────────────────────────────
+    {
+        let inherited: HashMap<&str, i16> = station_nodes
+            .iter()
+            .filter_map(|n| {
+                n.wheelchair_boarding
+                    .filter(|&w| w != 0)
+                    .map(|w| (n.stop_id.as_str(), w))
+            })
+            .collect();
+
+        let mut resolved = 0usize;
+        for s in stops.iter_mut() {
+            if matches!(s.wheelchair_boarding, None | Some(0)) {
+                if let Some(&w) = s
+                    .parent_station
+                    .as_deref()
+                    .and_then(|p| inherited.get(p))
+                {
+                    s.wheelchair_boarding = Some(w);
+                    resolved += 1;
+                }
+            }
+        }
+        info!(resolved, "wheelchair_boarding inherited from parent stations");
+    }
+
     // 10. Pathway edges
     let rows = sqlx::query(
         "SELECT from_id, to_id, mode, traversal_s, length_m, stair_count \
-         FROM ref.pathway_edges",
+         FROM ref.pathway_edges WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton)",
     )
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
     .context("loading ref.pathway_edges")?;
 
@@ -393,28 +479,41 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     info!(count = pathway_edges.len(), "loaded pathway edges");
 
     // ──────────────────────────────────────────────────────────────
-    // 11. Precomputed footpaths (gated on ops.walk_build.status)
+    // 11 + 12. ref.walk_pairs — fetched ONCE, used for both the
+    //          RAPTOR footpaths (gated on ops.walk_build.status)
+    //          and the response walk shapes/metadata.
     // ──────────────────────────────────────────────────────────────
     let walk_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM ops.walk_build WHERE feed_version = $1",
-    )
-    .bind(&feed_version)
-    .fetch_optional(pg)
-    .await
-    .context("fetching ops.walk_build status")?;
+        "SELECT status FROM ops.walk_build WHERE snapshot_id = $1",
+    ).bind(snapshot_id).fetch_optional(&mut *tx).await.context("fetching ops.walk_build status")?;
 
-    let footpaths: Vec<super::transfer_table::PrecomputedFootpath> =
+    let walk_rows = sqlx::query(
+        r#"WITH act AS (
+  SELECT stop_id FROM ref.stop_points WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton)),
+lk AS (
+  SELECT from_stop_id, to_stop_id, seconds::float8 AS seconds, coalesce(distance_m, 0)::float8 AS distance_m, geometry FROM ref.station_exit_links WHERE router_version = $1),
+p AS (
+  SELECT coalesce(a.from_stop_id, w.from_stop_id) AS from_stop_id, coalesce(b.to_stop_id, w.to_stop_id) AS to_stop_id,
+         (w.seconds + coalesce(a.seconds, 0) + coalesce(b.seconds, 0))::float8 AS seconds,
+         (w.distance_m + coalesce(a.distance_m, 0) + coalesce(b.distance_m, 0))::float8 AS distance_m,
+         w.unreliable_pct::float8 AS unreliable_pct, w.flags,
+         CASE WHEN w.geometry IS NULL THEN NULL ELSE coalesce(a.geometry, '[]'::jsonb) || w.geometry || coalesce(b.geometry, '[]'::jsonb) END AS geometry
+    FROM ref.walk_pairs w
+    LEFT JOIN (SELECT lk.* FROM lk JOIN ref.station_exits e ON e.exit_id = lk.to_stop_id) a ON a.to_stop_id = w.from_stop_id
+    LEFT JOIN (SELECT lk.* FROM lk JOIN ref.station_exits e ON e.exit_id = lk.from_stop_id) b ON b.from_stop_id = w.to_stop_id
+   WHERE w.router_version = $1
+  UNION ALL
+  SELECT from_stop_id, to_stop_id, seconds, distance_m, 0::float8, ARRAY['walk_v33']::text[], geometry FROM lk)
+SELECT DISTINCT ON (from_stop_id, to_stop_id) * FROM p
+ WHERE from_stop_id <> to_stop_id AND from_stop_id IN (SELECT stop_id FROM act) AND to_stop_id IN (SELECT stop_id FROM act)
+ ORDER BY from_stop_id, to_stop_id, seconds"#,
+    ).bind(&router_version).fetch_all(&mut *tx).await.context("loading ref.walk_pairs")?;
+
+
+    let mut footpaths: Vec<super::transfer_table::PrecomputedFootpath> =
         if walk_status.as_deref() == Some("ok") {
-            let rows = sqlx::query(
-                "SELECT from_stop_id, to_stop_id, seconds, distance_m, unreliable_pct \
-                 FROM ref.walk_pairs WHERE feed_version = $1",
-            )
-            .bind(&feed_version)
-            .fetch_all(pg)
-            .await
-            .context("loading ref.walk_pairs")?;
-
-            rows.iter()
+            walk_rows
+                .iter()
                 .map(|row| super::transfer_table::PrecomputedFootpath {
                     from_stop_id: row.get("from_stop_id"),
                     to_stop_id: row.get("to_stop_id"),
@@ -431,24 +530,6 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
             );
             Vec::new()
         };
-
-    info!(
-        count = footpaths.len(),
-        walk_status = ?walk_status,
-        "loaded precomputed footpaths"
-    );
-
-    // ──────────────────────────────────────────────────────────────
-    // 12. Walk shapes + metadata (for response assembly)
-    // ──────────────────────────────────────────────────────────────
-    let walk_rows = sqlx::query(
-        "SELECT from_stop_id, to_stop_id, distance_m, unreliable_pct, flags, geometry \
-         FROM ref.walk_pairs WHERE feed_version = $1",
-    )
-    .bind(&feed_version)
-    .fetch_all(pg)
-    .await
-    .context("loading ref.walk_pairs for shapes")?;
 
     let mut walk_shapes: HashMap<(String, String), Arc<Vec<[f64; 2]>>> =
         HashMap::with_capacity(walk_rows.len());
@@ -478,6 +559,25 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
             }
         }
     }
+    drop(walk_rows);
+
+    // The previous walker could bridge disconnected components. A stored
+    // distance or even a shape alone does not establish v33 provenance.
+    let previous = footpaths.len();
+    footpaths.retain(|entry| {
+        let key = (entry.from_stop_id.clone(), entry.to_stop_id.clone());
+        walk_shapes.contains_key(&key)
+            && walk_meta.get(&key).is_some_and(|m| m.flags.iter().any(|f| f == "walk_v33"))
+    });
+    for m in walk_meta.values_mut() {
+        m.flags.retain(|f| f != "walk_v33");
+    }
+    info!(
+        count = footpaths.len(),
+        skipped_without_v33_shape = previous - footpaths.len(),
+        walk_status = ?walk_status,
+        "loaded precomputed footpaths"
+    );
 
     info!(
         meta = walk_meta.len(),
@@ -488,45 +588,64 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
     // ──────────────────────────────────────────────────────────────
     // 13. Pattern shapes (transit polylines per pattern_id)
     //
-    // Reads from cur.pattern_shapes view — it aggregates core.shapes
-    // joined via core.trips.shape_id, grouped by pattern_id.
-    // Shape points are [lat, lon, dist_m] where dist_m is cumulative
-    // in meters (cur.shapes applies ops.units.shape_scale).
+    // Agency-agnostic: any feed-supplied distance (3rd value) is IGNORED
+    // and cumulative meters are recomputed from the geometry. Works the
+    // same for TTC, GO (NULL distances) or any future feed.
     // ──────────────────────────────────────────────────────────────
-    let pattern_shapes: HashMap<String, Arc<Vec<[f64; 3]>>> = sqlx::query(
-        "SELECT pattern_id, pts FROM cur.pattern_shapes WHERE feed_version = $1",
+    let shape_rows = sqlx::query(
+        "SELECT pattern_id, pts FROM ref.pattern_shapes WHERE source IN (SELECT m.source FROM ops.network_member m JOIN ops.active_snapshot a ON a.snapshot_id = m.snapshot_id WHERE a.singleton)",
     )
-    .bind(&feed_version)
-    .fetch_all(pg)
+    .fetch_all(&mut *tx)
     .await
-    .context("loading cur.pattern_shapes")?
-    .into_iter()
-    .filter_map(|row| {
+    .context("loading ref.pattern_shapes")?;
+    tx.commit().await?;
+
+    let mut pattern_shapes: HashMap<String, Arc<Vec<[f64; 3]>>> =
+        HashMap::with_capacity(shape_rows.len());
+    let mut bad_shapes = 0usize;
+
+    for row in shape_rows {
         let pid: String = row.get("pattern_id");
         let pts_json: serde_json::Value = row.get("pts");
-        let pts: Vec<[f64; 3]> = serde_json::from_value(pts_json).ok()?;
-        if pts.len() < 2 {
-            return None;
-        }
-        Some((pid, Arc::new(pts)))
-    })
-    .collect();
 
-    info!(count = pattern_shapes.len(), "loaded pattern shapes");
+        // Tolerant parse: [[lat, lon, dist_or_null], ...]
+        let Ok(raw) = serde_json::from_value::<Vec<Vec<Option<f64>>>>(pts_json) else {
+            bad_shapes += 1;
+            continue;
+        };
+
+        let mut pts: Vec<[f64; 3]> = Vec::with_capacity(raw.len());
+        let mut cum = 0.0f64;
+        for p in &raw {
+            let (Some(Some(lat)), Some(Some(lon))) = (p.first(), p.get(1)) else {
+                continue; // skip malformed vertex
+            };
+            if let Some(prev) = pts.last() {
+                cum += haversine_m(prev[0], prev[1], *lat, *lon);
+            }
+            pts.push([*lat, *lon, cum]);
+        }
+
+        if pts.len() < 2 {
+            bad_shapes += 1;
+            continue;
+        }
+        pattern_shapes.insert(pid, Arc::new(pts));
+    }
+
+    info!(count = pattern_shapes.len(), bad_shapes, "loaded pattern shapes");
 
     // ──────────────────────────────────────────────────────────────
-    // 14. Pre-compute (start, end) shape indices per pattern stop
+    // 14. Pre-compute (start, end) shape vertex indices per pattern stop
     //
-    // For each pattern stop, find the shape vertex nearest to it:
-    //   - Fast path: binary search on shape_dist_traveled if pattern_stops.dist_m set
-    //   - Fallback: nearest-point match on (lat, lon)
-    // Then store (this_stop_idx, next_stop_idx) for O(1) slicing per query.
+    // One algorithm for every agency: monotone snap of the ordered stops
+    // onto the shape (minimum total squared distance, indices non-decreasing).
     // ──────────────────────────────────────────────────────────────
     let mut pattern_shape_positions: Vec<(u32, u32)> =
         vec![(0, 0); pattern_stops_flat.len()];
 
-    let mut used_dist = 0usize;
-    let mut used_nearest = 0usize;
+    let mut snapped_patterns = 0usize;
+    let mut degenerate_stops = 0usize;
 
     for (pat_idx, pattern) in patterns.iter().enumerate() {
         let Some(shape) = pattern_shapes.get(&pattern.pattern_id) else {
@@ -537,56 +656,35 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
             continue;
         }
 
-        let mut stop_shape_idxs: Vec<usize> = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            let ps = &pattern_stops_flat[(base + i) as usize];
-            let stop = &stops[ps.stop_idx as usize];
+        let stop_coords: Vec<(f64, f64)> = (0..len)
+            .map(|i| {
+                let ps = &pattern_stops_flat[(base + i) as usize];
+                let s = &stops[ps.stop_idx as usize];
+                (s.lat, s.lon)
+            })
+            .collect();
 
-            if let Some(d) = ps.dist_m {
-                let mut lo = 0usize;
-                let mut hi = shape.len();
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    if shape[mid][2] < d {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                stop_shape_idxs.push(lo.min(shape.len() - 1));
-                used_dist += 1;
-            } else {
-                let mut best_i = 0usize;
-                let mut best_d = f64::MAX;
-                for (si, pt) in shape.iter().enumerate() {
-                    let dx = pt[0] - stop.lat;
-                    let dy = pt[1] - stop.lon;
-                    let d = dx * dx + dy * dy;
-                    if d < best_d {
-                        best_d = d;
-                        best_i = si;
-                    }
-                }
-                stop_shape_idxs.push(best_i);
-                used_nearest += 1;
-            }
-        }
+        let idxs = snap_stops_monotone(shape, &stop_coords);
 
         for i in 0..len as usize {
-            let start = stop_shape_idxs[i] as u32;
-            let end = if i + 1 < stop_shape_idxs.len() {
-                stop_shape_idxs[i + 1] as u32
+            let start = idxs[i] as u32;
+            let end = if i + 1 < idxs.len() {
+                idxs[i + 1] as u32
             } else {
                 (shape.len() - 1) as u32
             };
+            if end <= start {
+                degenerate_stops += 1;
+            }
             pattern_shape_positions[(base as usize) + i] = (start, end);
         }
+        snapped_patterns += 1;
     }
 
     info!(
         positions = pattern_shape_positions.len(),
-        used_dist,
-        used_nearest,
+        snapped_patterns,
+        degenerate_stops,
         "pattern shape positions computed"
     );
 
@@ -619,6 +717,8 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
         trip_stops_range,
         departures_flat,
         departures_range,
+        pattern_index,
+        lines,
         patterns,
         pattern_idx_by_id,
         pattern_stops_flat,
@@ -648,5 +748,74 @@ pub async fn load(pg: &PgPool, opts: LoadOptions) -> anyhow::Result<Graph> {
         "graph load complete"
     );
 
-    Ok(graph)
+    Ok((graph, key))
+}
+
+// ──────────────────────────────────────────────────────────────────
+// Helpers
+// ──────────────────────────────────────────────────────────────────
+
+fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const R: f64 = 6_371_000.0;
+    let phi1 = lat1.to_radians();
+    let phi2 = lat2.to_radians();
+    let dphi = (lat2 - lat1).to_radians();
+    let dlambda = (lon2 - lon1).to_radians();
+    let a = (dphi / 2.0).sin().powi(2)
+        + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
+    2.0 * R * a.sqrt().asin()
+}
+
+/// Assign each ordered stop a shape vertex index so indices are
+/// non-decreasing and total squared distance (stop -> vertex) is minimal.
+/// O(stops * shape_len) time and memory; fine for transit-sized inputs.
+fn snap_stops_monotone(shape: &[[f64; 3]], stops: &[(f64, f64)]) -> Vec<usize> {
+    let n = shape.len();
+    let m = stops.len();
+    if n == 0 || m == 0 {
+        return vec![0; m];
+    }
+
+    // Local equirectangular metric in meters (accurate at city scale).
+    let cos_lat = stops[0].0.to_radians().cos();
+    let d2 = |s: (f64, f64), p: &[f64; 3]| -> f64 {
+        let dy = (p[0] - s.0) * 111_320.0;
+        let dx = (p[1] - s.1) * 111_320.0 * cos_lat;
+        dx * dx + dy * dy
+    };
+
+    // parent[i*n + j] = best vertex k <= j for stop i-1, given stop i sits at j
+    let mut parent = vec![0u32; n * m];
+    let mut prev_cost: Vec<f64> = shape.iter().map(|p| d2(stops[0], p)).collect();
+    let mut cur_cost = vec![0.0f64; n];
+
+    for i in 1..m {
+        let mut best = f64::MAX;
+        let mut best_k = 0usize;
+        for j in 0..n {
+            if prev_cost[j] < best {
+                best = prev_cost[j];
+                best_k = j;
+            }
+            cur_cost[j] = best + d2(stops[i], &shape[j]);
+            parent[i * n + j] = best_k as u32;
+        }
+        std::mem::swap(&mut prev_cost, &mut cur_cost);
+    }
+
+    // Backtrack from the cheapest final vertex.
+    let mut j = prev_cost
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(j, _)| j)
+        .unwrap_or(0);
+
+    let mut out = vec![0usize; m];
+    out[m - 1] = j;
+    for i in (1..m).rev() {
+        j = parent[i * n + j] as usize;
+        out[i - 1] = j;
+    }
+    out
 }

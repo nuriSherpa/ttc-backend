@@ -177,11 +177,11 @@ BEGIN
 END $$;
 
 REVOKE ALL ON FUNCTION stats.refresh_all(interval, integer) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION stats.refresh_all(interval, integer) TO ttc_worker;
+GRANT EXECUTE ON FUNCTION stats.refresh_all(interval, integer) TO projectt_worker;
 
-GRANT USAGE ON SCHEMA stats TO ttc_app, ttc_worker;
-GRANT SELECT ON ALL TABLES IN SCHEMA stats TO ttc_app;
-GRANT ALL    ON ALL TABLES IN SCHEMA stats TO ttc_worker;
+GRANT USAGE ON SCHEMA stats TO projectt_app, projectt_worker;
+GRANT SELECT ON ALL TABLES IN SCHEMA stats TO projectt_app;
+GRANT ALL    ON ALL TABLES IN SCHEMA stats TO projectt_worker;
 
 INSERT INTO ops.schema_version (version, note)
 VALUES ('012', 'stats aggregates')

@@ -1,0 +1,5 @@
+duckdb
+pyarrow
+shapely
+pyproj
+osmium>=4.0,<5

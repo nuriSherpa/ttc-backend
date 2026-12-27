@@ -3,21 +3,19 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ttc-rt-ingestor:latest
-    container_name: ttc-rt-ingestor
+    image: projectt-rt-ingestor:latest
+    container_name: projectt-rt-ingestor
     restart: unless-stopped
     environment:
       NODE_ENV: production
       LOG_LEVEL: info
       MODE: loop
       INTERVAL_MS: '15000'
-      DATABASE_URL: postgresql://ttc_admin:${POSTGRES_PASSWORD}@postgres:5432/ttc
+      DATABASE_URL: postgresql://projectt_admin:${POSTGRES_PASSWORD}@postgres:5432/projectt
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
-      FEED_VEHICLES: https://bustime.ttc.ca/gtfsrt/vehicles
-      FEED_TRIPS: https://bustime.ttc.ca/gtfsrt/trips
-      FEED_ALERTS: https://bustime.ttc.ca/gtfsrt/alerts
-      FETCH_TIMEOUT_MS: '10000'
+      FETCH_TIMEOUT_MS: '5000'
       FETCH_RETRIES: '2'
+      GO_API_KEY: ${GO_API_KEY}
     logging:
       driver: json-file
       options:

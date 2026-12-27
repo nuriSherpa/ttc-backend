@@ -13,6 +13,9 @@ export interface ParsedVehicle {
   current_status: number | null;
   occupancy: number | null;
   vehicle_ts: Date | null;
+  vehicle_label: string | null;
+  start_date: string | null; // YYYYMMDD
+  congestion_level: number | null;
 }
 
 export interface ParsedTripStop {
@@ -36,6 +39,7 @@ export interface ParsedTrip {
 
 export interface ParsedAlert {
   alert_id: string;
+  source_alert_id?: string;
   cause: number | null;
   effect: number | null;
   severity_level: number | null;

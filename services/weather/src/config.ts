@@ -2,9 +2,9 @@ import { z } from 'zod';
 
 const Schema = z.object({
   PGHOST: z.string().default('postgres'),
-  PGUSER: z.string().default('ttc_admin'),
+  PGUSER: z.string().default('projectt_admin'),
   PGPASSWORD: z.string(),
-  PGDATABASE: z.string().default('ttc'),
+  PGDATABASE: z.string().default('projectt'),
   REDIS_URL: z.string().min(1),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   BACKFILL_DAYS: z.coerce.number().default(90),

@@ -4,6 +4,7 @@ mod db;
 mod gates;
 mod graph;
 mod http;
+mod packs;
 mod raptor;
 mod walk;
 pub mod journey;
@@ -21,9 +22,10 @@ use axum::Router;
 use tokio::sync::RwLock;
 use tracing::info;
 
+use crate::graph::alerts::AlertIndex;
 use crate::graph::{
     live::LiveDelays,
-    loader::{load, LoadOptions},
+    loader::{load, refresh_key, LoadOptions},
     reliability::ReliabilityCache,
     Graph,
 };
@@ -38,22 +40,61 @@ pub struct AppState {
     pub graph: Arc<RwLock<Graph>>,
     pub graph_loaded: Arc<AtomicBool>,
     pub weather: graph::weather::WeatherCache,
-    /// Layer 10 — live delays from `rt.stop_eta`, refreshed every 30s.
-    pub live: Arc<RwLock<LiveDelays>>,
+    /// Layer 10 — live delays from Redis, refreshed every 30s.
+    pub live: Arc<RwLock<Arc<LiveDelays>>>,
+    /// Layer 11 — service alerts, refreshed every 30s.
+    pub alerts: Arc<RwLock<Arc<AlertIndex>>>,
     /// Layer 8 — reliability scores from `stats.route_reliability`.
     pub reliability: Arc<RwLock<ReliabilityCache>>,
     /// Layer 2 — OSM walking graph for real pedestrian routing.
-    pub walk: Arc<crate::graph::walk::WalkGraph>,
+    pub walk: Arc<std::sync::RwLock<Arc<crate::graph::walk::WalkGraph>>>,
+    /// Static data packs per agency, rebuilt with the graph.
+    pub packs: packs::SharedPacks,
 }
 
 /// Hash of the ordered stop IDs. WalkGraph snaps stops by index once at
 /// startup, so any change in stop order or membership makes it stale.
+impl AppState {
+    /// The walking graph in use. Stable while a graph read lock is held.
+    pub fn walk(&self) -> Arc<crate::graph::walk::WalkGraph> {
+        self.walk.read().unwrap().clone()
+    }
+}
+
+/// The snapshot folder that "current" points to right now.
+fn resolve_walk_dir(dir: &str) -> std::path::PathBuf {
+    let root = std::path::PathBuf::from(dir);
+    let current = root.join("current");
+    let path = if current.exists() { current } else { root };
+    path.canonicalize().unwrap_or(path)
+}
+
 fn stops_signature(stops: &[crate::graph::types::Stop]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for s in stops {
         s.stop_id.hash(&mut h);
+        s.lat.to_bits().hash(&mut h);
+        s.lon.to_bits().hash(&mut h);
     }
     h.finish()
+}
+
+/// true: if a refresh loop ever ends (a panic), stop the process so that
+/// Docker restarts it, instead of serving stale data.
+const EXIT_IF_REFRESH_DIES: bool = true;
+
+fn watched<F>(name: &'static str, task: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let handle = tokio::spawn(task);
+    tokio::spawn(async move {
+        let result = handle.await;
+        tracing::error!(task = name, err = ?result.err(), "background task ended");
+        if EXIT_IF_REFRESH_DIES {
+            std::process::exit(1);
+        }
+    });
 }
 
 #[tokio::main]
@@ -64,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("ttc_router=info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("projectt_router=info")),
         )
         .init();
 
@@ -82,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
     // ──────────────────────────────────────────────────────────────
     // Layer 1 — graph (synchronous, must succeed)
     // ──────────────────────────────────────────────────────────────
-    let graph = load(&pg, LoadOptions { horizon_days: 3 }).await?;
+    let (graph, first_key) = load(&pg, LoadOptions::default()).await?;
     info!(
         duration_ms = graph.load_duration_ms,
         stops = graph.stops.len(),
@@ -109,10 +150,8 @@ async fn main() -> anyhow::Result<()> {
 
     info!(dir = %walkgraph_dir, "loading OSM walk graph");
     let t_walk = Instant::now();
-    let walk_graph = Arc::new(crate::graph::walk::WalkGraph::load(
-        &walkgraph_dir,
-        &stops_coords,
-    ));
+    let walk_path = resolve_walk_dir(&walkgraph_dir);
+    let walk_graph = Arc::new(crate::graph::walk::WalkGraph::load(&walk_path, &stops_coords));
     info!(ms = t_walk.elapsed().as_millis() as u64, "OSM walk graph loaded");
 
     // Warm the per-thread search buffers so the first request doesn't pay
@@ -121,15 +160,7 @@ async fn main() -> anyhow::Result<()> {
         let w = walk_graph.clone();
         let t0 = Instant::now();
         tokio::task::spawn_blocking(move || {
-            use rayon::prelude::*;
-            (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
-                let _ = w.access_routes(
-                    43.7,
-                    -79.4,
-                    &[0, 1, 2, 3],
-                    crate::graph::walk::WalkEnv::default(),
-                );
-            });
+            w.warm_scratch();
         })
         .await
         .ok();
@@ -160,30 +191,45 @@ async fn main() -> anyhow::Result<()> {
     // ──────────────────────────────────────────────────────────────
     // Layer 10 — live delays cache (populated after state build)
     // ──────────────────────────────────────────────────────────────
-    let live_cache = Arc::new(RwLock::new(LiveDelays::empty()));
+    let live_cache = Arc::new(RwLock::new(Arc::new(LiveDelays::empty())));
+
+    // ──────────────────────────────────────────────────────────────
+    // Layer 11 — service alerts cache (populated after state build)
+    // ──────────────────────────────────────────────────────────────
+    let alerts_cache = Arc::new(RwLock::new(Arc::new(AlertIndex::empty())));
 
     // ──────────────────────────────────────────────────────────────
     // Build shared state
     // ──────────────────────────────────────────────────────────────
     let ctx_loader = Arc::new(context::loader::CtxLoader::new(pg.clone(), redis.clone()));
+    let first_packs = packs::build(&pg, &graph).await.unwrap_or_else(|e| {
+        tracing::error!(err = %e, "pack build failed (non-fatal)");
+        Default::default()
+    });
+    let packs_lock: packs::SharedPacks = Arc::new(RwLock::new(Arc::new(first_packs)));
     let graph_lock = Arc::new(RwLock::new(graph));
     let graph_loaded = Arc::new(AtomicBool::new(true));
 
     // First live load — populate cache before router ready.
     {
         let g = graph_lock.read().await;
-        match graph::live::load(&pg, &g).await {
+        match graph::live::load(&redis, &g).await {
             Ok(loaded) => {
                 info!(rows = loaded.row_count, "live delays loaded");
-                *live_cache.write().await = loaded;
+                *live_cache.write().await = Arc::new(loaded);
             }
             Err(e) => tracing::warn!(err = %e, "live load failed (non-fatal)"),
+        }
+        match graph::alerts::load(&redis, &g).await {
+            Ok(a) => *alerts_cache.write().await = Arc::new(a),
+            Err(e) => tracing::warn!(err = %e, "alerts load failed (non-fatal)"),
         }
     }
 
     // ──────────────────────────────────────────────────────────────
     // Build AppState
     // ──────────────────────────────────────────────────────────────
+    let walk_lock = Arc::new(std::sync::RwLock::new(walk_graph));
     let state = AppState {
         pg,
         redis,
@@ -194,8 +240,10 @@ async fn main() -> anyhow::Result<()> {
         graph_loaded: graph_loaded.clone(),
         weather: weather_cache.clone(),
         live: live_cache.clone(),
+        alerts: alerts_cache.clone(),
         reliability: reliability_cache.clone(),
-        walk: walk_graph.clone(),
+        walk: walk_lock.clone(),
+        packs: packs_lock.clone(),
     };
 
     // ──────────────────────────────────────────────────────────────
@@ -217,24 +265,96 @@ async fn main() -> anyhow::Result<()> {
     {
         let pg_clone = state.pg.clone();
         let graph_lock_clone = graph_lock.clone();
-        tokio::spawn(async move {
+        let packs_clone = packs_lock.clone();
+        let walk_swap = walk_lock.clone();
+        let mut last_key = first_key;
+        let redis_clone = state.redis.clone();
+        let live_swap = live_cache.clone();
+        let alerts_swap = alerts_cache.clone();
+        let walk_dir = walkgraph_dir.clone();
+        let mut walk_path = walk_path.clone();
+        let mut stops_sig = stops_sig;
+        watched("graph", async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(900));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                match refresh_key(&pg_clone).await {
+                    Ok(k) if k == last_key && resolve_walk_dir(&walk_dir) == walk_path => {
+                        info!("graph unchanged, refresh skipped");
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!(err = %format!("{e:#}"), "refresh check failed");
+                        continue;
+                    }
+                }
                 info!("graph refresh starting");
                 match load(&pg_clone, LoadOptions::default()).await {
-                    Ok(new_graph) => {
-                        if stops_signature(&new_graph.stops) != stops_sig {
-                            tracing::error!(
-                                new_stops = new_graph.stops.len(),
-                                "stop list changed: walk graph anchors are stale, restart the router"
-                            );
+                    Ok((new_graph, new_key)) => {
+                        let new_sig = stops_signature(&new_graph.stops);
+                        let new_path = resolve_walk_dir(&walk_dir);
+                        let mut new_walk = None;
+                        if new_sig != stops_sig || new_path != walk_path {
+                            let coords: Vec<(f64, f64)> =
+                                new_graph.stops.iter().map(|s| (s.lat, s.lon)).collect();
+                            let path = new_path.clone();
+                            let task = tokio::task::spawn_blocking(move || {
+                                let w = Arc::new(crate::graph::walk::WalkGraph::load(&path, &coords));
+                                w.warm_scratch();
+                                w
+                            });
+                            match task.await {
+                                Ok(w) => new_walk = Some(w),
+                                Err(e) => {
+                                    tracing::error!(err = %e, "walk graph reload failed, keeping old one");
+                                    if new_sig != stops_sig {
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                         let duration_ms = new_graph.load_duration_ms;
                         let departures = new_graph.departures_flat.len();
-                        *graph_lock_clone.write().await = new_graph;
-                        info!(duration_ms, departures, "graph refreshed");
+                        // Built before the swap, so no lock is held meanwhile.
+                        let new_packs = match packs::build(&pg_clone, &new_graph).await {
+                            Ok(p) => Arc::new(p),
+                            Err(e) => {
+                                tracing::error!(err = %e, "pack build failed, keeping previous generation");
+                                continue;
+                            }
+                        };
+                        let new_live = graph::live::load(&redis_clone, &new_graph).await;
+                        let new_alerts = graph::alerts::load(&redis_clone, &new_graph).await;
+                        let t_wait = Instant::now();
+                        let mut guard = graph_lock_clone.write().await;
+                        let wait_ms = t_wait.elapsed().as_millis() as u64;
+                        let t_swap = Instant::now();
+                        let old = std::mem::replace(&mut *guard, new_graph);
+                        let old_walk = new_walk.map(|w| {
+                            walk_path = new_path;
+                            stops_sig = new_sig;
+                            std::mem::replace(&mut *walk_swap.write().unwrap(), w)
+                        });
+                        // Lock order is graph, then packs.
+                        let old_packs = std::mem::replace(&mut *packs_clone.write().await, new_packs);
+                        if let Ok(v) = new_live {
+                            *live_swap.write().await = Arc::new(v);
+                        }
+                        if let Ok(v) = new_alerts {
+                            *alerts_swap.write().await = Arc::new(v);
+                        }
+                        last_key = new_key;
+                        drop(guard);
+                        if old_walk.is_some() {
+                            info!(dir = %walk_path.display(), "walk graph swapped");
+                        }
+                        drop(old_walk);
+                        let swap_ms = t_swap.elapsed().as_millis() as u64;
+                        info!(duration_ms, departures, wait_ms, swap_ms, "graph refreshed");
+                        drop(old); // slow, so done with no lock held
+                        drop(old_packs);
                     }
                     Err(e) => tracing::error!(err = %e, "graph refresh failed"),
                 }
@@ -248,7 +368,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let pg_clone = state.pg.clone();
         let weather_clone = state.weather.clone();
-        tokio::spawn(async move {
+        watched("weather", async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(600));
             ticker.tick().await;
             loop {
@@ -266,7 +386,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let pg_clone = state.pg.clone();
         let rel_clone = state.reliability.clone();
-        tokio::spawn(async move {
+        watched("reliability", async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1800));
             ticker.tick().await;
             loop {
@@ -284,28 +404,39 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ──────────────────────────────────────────────────────────────
-    // Background: live delays refresh every 30 seconds (Layer 10)
+    // Background: live delays + alerts refresh every 30 seconds
+    // (Layer 10 / Layer 11)
     // ──────────────────────────────────────────────────────────────
     {
-        let pg_clone = state.pg.clone();
+        let redis_clone = state.redis.clone();
         let live_clone = state.live.clone();
+        let alerts_clone = state.alerts.clone();
         let graph_lock_clone = graph_lock.clone();
-        tokio::spawn(async move {
+        watched("live", async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
                 let result = {
                     let g = graph_lock_clone.read().await;
-                    graph::live::load(&pg_clone, &g).await
+                    graph::live::load(&redis_clone, &g).await
                 };
                 match result {
                     Ok(loaded) => {
                         let rows = loaded.row_count;
-                        *live_clone.write().await = loaded;
+                        let old = std::mem::replace(&mut *live_clone.write().await, Arc::new(loaded));
+                        drop(old);
                         tracing::debug!(rows, "live delays refreshed");
                     }
                     Err(e) => tracing::warn!(err = %e, "live refresh failed"),
+                }
+                let a = {
+                    let g = graph_lock_clone.read().await;
+                    graph::alerts::load(&redis_clone, &g).await
+                };
+                match a {
+                    Ok(a) => *alerts_clone.write().await = Arc::new(a),
+                    Err(e) => tracing::warn!(err = %e, "alerts refresh failed"),
                 }
             }
         });
@@ -322,6 +453,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/debug/walk", get(http::handlers::walk))
         .route("/debug/gates", get(http::handlers::gates))
         .route("/plan", post(http::handlers::plan))
+        .route("/packs/check", post(packs::check))
+        .route("/packs/:agency/:version", get(packs::download))
         .route("/debug/raptor", get(http::handlers::raptor))
         .with_state(state);
 

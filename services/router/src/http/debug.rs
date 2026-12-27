@@ -231,7 +231,7 @@ pub async fn print_snapshot(state: &AppState) {
 
     println!();
     println!("╔═══════════════════════════════════════════════════════════════╗");
-    println!("║  DATA SNAPSHOT — what ttc-router sees                         ║");
+    println!("║  DATA SNAPSHOT — what projectt-router sees                         ║");
     println!("╚═══════════════════════════════════════════════════════════════╝");
     if let Some(v) = &snap.graph_status.feed_version {
         println!("  Feed version: {}", v);

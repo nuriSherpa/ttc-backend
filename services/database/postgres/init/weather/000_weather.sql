@@ -73,7 +73,7 @@ BEGIN
   RETURN v_n;
 END $$;
 
-GRANT SELECT ON ref.weather_grid, ref.weather_hourly TO ttc_app, ttc_worker;
+GRANT SELECT ON ref.weather_grid, ref.weather_hourly TO projectt_app, projectt_worker;
 
 INSERT INTO ops.schema_version (version, note)
 VALUES ('013', 'weather grid + hourly history') ON CONFLICT DO NOTHING;

@@ -1,20 +1,26 @@
 services:
   router:
     build: .
-    container_name: ttc-router
+    container_name: projectt-router
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      maintainer:
+        condition: service_started
+
     environment:
       PORT: '8081'
-      RUST_LOG: ttc_router=debug
-      PGDSN: 'postgres://ttc_router:${ROUTER_DB_PASSWORD}@postgres:5432/ttc?sslmode=disable'
-      REDIS_URL: 'redis://redis:6379'
+      RUST_LOG: info,sqlx=warn
+      PGDSN: 'postgres://projectt_router:${ROUTER_DB_PASSWORD}@postgres:5432/projectt?sslmode=disable'
+      REDIS_URL: 'redis://:${REDIS_PASSWORD}@redis:6379/0'
       INTERNAL_TOKEN: '${INTERNAL_TOKEN}'
-      WALKGRAPH_DIR: /data/walkgraph
+      WALKGRAPH_DIR: /data/walkgraph/current
+      ROUTER_COMPACT: '1'
+      LATENCY_SLOW_MS: '100'
+      WALK_PROFILE_MS: '5'
     volumes:
       - walkgraph:/data/walkgraph:ro
     ports:

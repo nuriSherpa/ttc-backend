@@ -1,0 +1,19 @@
+{
+  "name": "gta",
+  "output": "config/gta_boundary.geojson",
+  "buffer_m": 1000,
+  "simplify_m": 20,
+  "source": {
+    "query_url": "https://geo.statcan.gc.ca/geo_wa/rest/services/2021/Cartographic_boundary_files/MapServer/4/query",
+    "id_field": "CDUID",
+    "name_field": "CDNAME",
+    "attribution": "Statistics Canada, 2021 Census cartographic boundary files (census divisions)"
+  },
+  "regions": {
+    "3518": "Durham",
+    "3519": "York",
+    "3520": "Toronto",
+    "3521": "Peel",
+    "3524": "Halton"
+  }
+}

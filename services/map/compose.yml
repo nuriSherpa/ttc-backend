@@ -1,0 +1,9 @@
+services:
+  map-pipeline:
+    build: .
+    image: projectt-map-pipeline
+    container_name: projectt-map-pipeline
+    profiles: ['map']
+    volumes:
+      - map_data:/map-data:ro
+      - map_out:/map-out

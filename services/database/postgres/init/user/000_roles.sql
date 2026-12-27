@@ -10,18 +10,18 @@ COMMENT ON SCHEMA app IS 'Per-user data. RLS-protected. Never joined to data.*.'
 
 DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ttc_app') THEN
-    CREATE ROLE ttc_app LOGIN;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'projectt_app') THEN
+    CREATE ROLE projectt_app LOGIN;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ttc_auth_fn') THEN
-    CREATE ROLE ttc_auth_fn NOLOGIN;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'projectt_auth_fn') THEN
+    CREATE ROLE projectt_auth_fn NOLOGIN;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ttc_worker') THEN
-    CREATE ROLE ttc_worker NOLOGIN;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'projectt_worker') THEN
+    CREATE ROLE projectt_worker NOLOGIN;
   END IF;
 END $$;
 
-GRANT USAGE ON SCHEMA app TO ttc_app, ttc_auth_fn, ttc_worker;
+GRANT USAGE ON SCHEMA app TO projectt_app, projectt_auth_fn, projectt_worker;
 
 CREATE OR REPLACE FUNCTION app.current_user_id() RETURNS uuid
 LANGUAGE sql STABLE AS $$

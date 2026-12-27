@@ -32,7 +32,7 @@ BEGIN
 END $$;
 
 REVOKE ALL ON FUNCTION app.create_account(bytea, text, text, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.create_account(bytea, text, text, text) TO ttc_app;
+GRANT EXECUTE ON FUNCTION app.create_account(bytea, text, text, text) TO projectt_app;
 
 -- Seed 1:1 rows when a new account is created.
 CREATE OR REPLACE FUNCTION app.seed_user_defaults()
@@ -77,7 +77,7 @@ BEGIN
 END $$;
 
 REVOKE ALL ON FUNCTION app.record_consent(text, boolean, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.record_consent(text, boolean, text) TO ttc_app;
+GRANT EXECUTE ON FUNCTION app.record_consent(text, boolean, text) TO projectt_app;
 
 -- Auth: bearer token -> session. Atomic UPDATE...RETURNING touches last_used_at.
 CREATE OR REPLACE FUNCTION app.auth_session_lookup(p_token_hash text)
@@ -108,15 +108,15 @@ AS $$
      AND a.status IN ('active','pending_deletion');
 $$;
 
-GRANT CREATE ON SCHEMA app TO ttc_auth_fn;
-ALTER FUNCTION app.auth_session_lookup(text)   OWNER TO ttc_auth_fn;
-ALTER FUNCTION app.auth_recovery_lookup(bytea) OWNER TO ttc_auth_fn;
-REVOKE CREATE ON SCHEMA app FROM ttc_auth_fn;
+GRANT CREATE ON SCHEMA app TO projectt_auth_fn;
+ALTER FUNCTION app.auth_session_lookup(text)   OWNER TO projectt_auth_fn;
+ALTER FUNCTION app.auth_recovery_lookup(bytea) OWNER TO projectt_auth_fn;
+REVOKE CREATE ON SCHEMA app FROM projectt_auth_fn;
 
 REVOKE ALL ON FUNCTION app.auth_session_lookup(text)   FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.auth_recovery_lookup(bytea) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.auth_session_lookup(text)   TO ttc_app;
-GRANT EXECUTE ON FUNCTION app.auth_recovery_lookup(bytea) TO ttc_app;
+GRANT EXECUTE ON FUNCTION app.auth_session_lookup(text)   TO projectt_app;
+GRANT EXECUTE ON FUNCTION app.auth_recovery_lookup(bytea) TO projectt_app;
 
 -- Schema version bump.
 INSERT INTO ops.schema_version (version) VALUES (8) ON CONFLICT DO NOTHING;

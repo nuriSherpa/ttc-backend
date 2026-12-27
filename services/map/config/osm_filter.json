@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "note": "Used for map tiles only. The walker has its own filter and is not changed by this file.",
+  "highway_drop": ["proposed", "construction", "raceway"],
+  "walk_ways": ["footway", "path", "cycleway", "pedestrian", "steps"],
+  "walk_drop_access": ["private", "no", "customers"],
+  "walk_drop_foot": ["no", "private", "customers"],
+  "service_keep": ["alley", "laneway"],
+  "service_drop": ["parking_aisle", "driveway", "drive-through", "emergency_access", "drop_off", "pick_up_drop_off", "shared_driveway", "slipway"],
+  "service_untagged_rule": "keep if it has a name, or has no access tag; drop if access is private, customers or no",
+  "status": "access values on untagged service ways not yet confirmed"
+}

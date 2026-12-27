@@ -1,51 +1,73 @@
 import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
+export interface SourceState {
+  last_modified_seen: string;
+  feed_version: string;
+  start_date: string;
+  end_date: string;
+}
+
+export interface PendingSource {
+  feed_version: string;
+  start_date: string;
+  end_date: string;
+}
+
+export interface MapDatasetState {
+  current_version: string | null;
+  last_attempt_at: string | null;
+  last_success_at: string | null;
+  last_error: string | null;
+}
+
 export interface MaintainerState {
-  /** ISO timestamp of the last time the update check ran. */
   last_check_at: string | null;
 
-  /** last_modified of the CKAN resource we most recently downloaded. */
+  /** @deprecated read `active_sources[id]` instead. */
   last_modified_seen: string | null;
-
-  /** The feed_version currently active in ops.feed. */
+  /** @deprecated no single active feed anymore. */
   active_feed_version: string | null;
 
-  /** ISO timestamp of the last successful nightly tick. */
   last_nightly_at: string | null;
-
-  /** ISO timestamp of the last successful walk build. */
   last_walk_build_at: string | null;
   last_walk_build_status: string | null;
 
-  /**
-   * A downloaded-but-not-yet-activated feed. We hold it here when its
-   * start_date is further in the future than ACTIVATE_DAYS_BEFORE_START.
-   */
-  pending: {
-    feed_version: string;
-    start_date: string; // YYYY-MM-DD
-    end_date: string; // YYYY-MM-DD
-    zip_path: string;
-  } | null;
+  /** Per-source: downloaded but not yet activated (not due yet). */
+  pending_sources: Record<string, PendingSource>;
 
-  /** ISO timestamp of the last successful maintain tick. */
   last_maintain_at: string | null;
-
-  /** The JSON report returned by the last ops.maintain(). */
   last_maintain_result: unknown;
+
+  /** Latest downloaded feed metadata per source. */
+  sources: Record<string, SourceState>;
+
+  /** source id -> feed_version currently in ops.feed. */
+  active_sources: Record<string, string>;
+
+  /** Last snapshot we created/activated. */
+  last_snapshot_id: number | null;
+  last_snapshot_status: string | null;
+
+  /** Map datasets (OSM, addresses): per-dataset download state. */
+  map_datasets: Record<string, MapDatasetState>;
 }
 
 const EMPTY: MaintainerState = {
   last_check_at: null,
   last_modified_seen: null,
   active_feed_version: null,
-  pending: null,
-  last_maintain_at: null,
-  last_maintain_result: null,
   last_nightly_at: null,
   last_walk_build_at: null,
   last_walk_build_status: null,
+  pending_sources: {},
+  last_maintain_at: null,
+  last_maintain_result: null,
+  sources: {},
+  active_sources: {},
+  last_snapshot_id: null,
+  last_snapshot_status: null,
+  map_datasets: {},
 };
 
 export class StateStore {
@@ -58,9 +80,23 @@ export class StateStore {
 
   async load(): Promise<void> {
     try {
-      const raw = await readFile(this.path, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<MaintainerState>;
-      this.current = { ...EMPTY, ...parsed };
+      const parsed = JSON.parse(await readFile(this.path, 'utf8')) as Partial<MaintainerState> & {
+        pending?: PendingSource | null;
+        pending_sources?: Record<string, PendingSource>;
+      };
+      this.current = {
+        ...EMPTY,
+        ...parsed,
+        sources: { ...EMPTY.sources, ...(parsed.sources ?? {}) },
+        active_sources: { ...EMPTY.active_sources, ...(parsed.active_sources ?? {}) },
+        pending_sources: {
+          ...EMPTY.pending_sources,
+          ...(parsed.pending_sources ?? {}),
+          // one-time migration from single-value pending
+          ...(parsed.pending ? { legacy: parsed.pending } : {}),
+        },
+      };
+      if (parsed.pending) delete (this.current.pending_sources as any).legacy;
     } catch {
       this.current = { ...EMPTY };
     }
@@ -70,15 +106,21 @@ export class StateStore {
     return this.current;
   }
 
+  private writing: Promise<void> = Promise.resolve();
+
+  /** Writes are queued so concurrent tasks never collide on the .tmp file. */
   async update(patch: Partial<MaintainerState>): Promise<void> {
     this.current = { ...this.current, ...patch };
-    await this.persist();
+    const snapshot = JSON.stringify(this.current, null, 2);
+    const run = this.writing.then(() => this.persist(snapshot));
+    this.writing = run.catch(() => {});
+    await run;
   }
 
-  private async persist(): Promise<void> {
+  private async persist(json: string): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
     const tmp = this.path + '.tmp';
-    await writeFile(tmp, JSON.stringify(this.current, null, 2));
+    await writeFile(tmp, json);
     await rename(tmp, this.path);
   }
 }

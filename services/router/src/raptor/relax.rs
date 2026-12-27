@@ -2,26 +2,27 @@ use crate::context::loader::UserPrefs;
 use crate::graph::Graph;
 use crate::graph::transfer_table::effective_seconds;
 
-pub fn same_station_transfers(
-    graph: &Graph,
+/// Footpaths out of `stop_idx` as (target stop, arrival). Lazy: no allocation,
+/// and no copy of the arrival array. The caller keeps the ones that improve.
+pub fn same_station_transfers<'a>(
+    graph: &'a Graph,
     stop_idx: u32,
     arrival_s: u32,
-    best_arrival: &[u32],
-    user: &UserPrefs,
+    user: &'a UserPrefs,
     weather_multiplier: f32,
-) -> Vec<(u32, u32)> {
-    let entries = &graph.transfer_table.from[stop_idx as usize];
-    let mut out = Vec::with_capacity(entries.len());
-
-    for entry in entries {
-        let Some(walk_s) = effective_seconds(entry, user, weather_multiplier) else {
-            continue;
-        };
-        let new_arrival = arrival_s + walk_s;
-        if new_arrival < best_arrival[entry.to as usize] {
-            out.push((entry.to, new_arrival));
-        }
-    }
-
-    out
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    graph.transfer_table.from[stop_idx as usize]
+        .iter()
+        .filter_map(move |entry| {
+            // Wheelchair users can't transfer onto a stop marked not accessible
+            // (GTFS wheelchair_boarding = 2). Unknown (0/None) is allowed.
+            if user.wheelchair_mode
+                && graph.stops[entry.to as usize].wheelchair_boarding == Some(2)
+            {
+                return None;
+            }
+            // None when the transfer is too long or has no usable path.
+            let walk_s = effective_seconds(entry, user, weather_multiplier)?;
+            Some((entry.to, arrival_s + walk_s))
+        })
 }

@@ -1,7 +1,7 @@
 -- ============================================================================
 -- routing/011_walker_grants.sql
 --
--- Complete grant set for ttc_worker. 010_grants.sql covered the write
+-- Complete grant set for projectt_worker. 010_grants.sql covered the write
 -- targets but missed three things walk_build.py actually needs:
 --
 --   USAGE ON SCHEMA core  — required to even reference core.stops
@@ -18,18 +18,18 @@
 BEGIN;
 
 -- Schema usage (belt + braces — 020_roles.sh already grants ops/ref/cur)
-GRANT USAGE ON SCHEMA ops, ref, cur TO ttc_worker;
-GRANT USAGE ON SCHEMA core TO ttc_worker;
+GRANT USAGE ON SCHEMA ops, ref, cur TO projectt_worker;
+GRANT USAGE ON SCHEMA core TO projectt_worker;
 
 -- Read targets
-GRANT SELECT ON core.stops       TO ttc_worker;
-GRANT SELECT ON ref.stop_points  TO ttc_worker;
-GRANT SELECT ON ref.footpaths    TO ttc_worker;
-GRANT SELECT ON ops.feed         TO ttc_worker;
+GRANT SELECT ON core.stops       TO projectt_worker;
+GRANT SELECT ON ref.stop_points  TO projectt_worker;
+GRANT SELECT ON ref.footpaths    TO projectt_worker;
+GRANT SELECT ON ops.feed         TO projectt_worker;
 
 -- Write targets (already in 010, repeated for standalone clarity)
-GRANT SELECT, INSERT, UPDATE, DELETE ON ref.transfer_pairs TO ttc_worker;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ref.walk_pairs     TO ttc_worker;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ops.walk_build     TO ttc_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ref.transfer_pairs TO projectt_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ref.walk_pairs     TO projectt_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ops.walk_build     TO projectt_worker;
 
 COMMIT;

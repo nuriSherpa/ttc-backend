@@ -6,22 +6,28 @@ export interface RunLoaderOptions {
 }
 
 /**
- * Run /tools/load_gtfs.sh <gtfs_dir> <feed_version> as a child process,
- * streaming its output to our stdout. Inherits env (PG*, DATABASE_URL).
+ * Run /tools/load_gtfs.sh <source> <gtfs_dir> <feed_version>.
  *
- * If `skipActivate` is true, sets SKIP_ACTIVATE=1 so load_gtfs.sh loads
- * core.* + ops.units only — no ref.rebuild, no ops.feed flip. The caller
- * must invoke ops.activate_feed() explicitly after walk compute finishes.
+ * The script must, in this order:
+ *   1. INSERT INTO ops.feed_version (source, feed_version, ...) ON CONFLICT ...
+ *   2. Load core.* rows tagged with feed_version
+ *   3. SELECT ops.detect_units(feed_version)
+ *   4. If $SKIP_ACTIVATE != '1':
+ *        SELECT ops.activate_feed(source, feed_version, 14)
+ *
+ * The maintainer does NOT set SKIP_ACTIVATE — each source flips its own
+ * ops.feed pointer before the snapshot/walk phase.
  */
 export function runLoader(
   script: string,
+  source: string,
   gtfsDir: string,
   feedVersion: string,
   log: Logger,
   opts: RunLoaderOptions = {},
 ): Promise<void> {
   log.info(
-    { script, gtfsDir, feedVersion, skipActivate: !!opts.skipActivate },
+    { script, source, gtfsDir, feedVersion, skipActivate: !!opts.skipActivate },
     'running gtfs loader',
   );
 
@@ -29,24 +35,21 @@ export function runLoader(
     const env = { ...process.env };
     if (opts.skipActivate) env.SKIP_ACTIVATE = '1';
 
-    const child = spawn('bash', [script, gtfsDir, feedVersion], {
+    const child = spawn('bash', [script, source, gtfsDir, feedVersion], {
       stdio: 'inherit',
       env,
     });
-
     child.on('error', (err) => {
       log.error({ err: err.message }, 'loader failed to start');
       reject(err);
     });
-
     child.on('close', (code) => {
       if (code === 0) {
-        log.info({ feedVersion }, 'loader succeeded');
+        log.info({ source, feedVersion }, 'loader succeeded');
         resolve();
       } else {
-        const e = new Error(`loader exited with code ${code}`);
-        log.error({ code, feedVersion }, 'loader failed');
-        reject(e);
+        log.error({ code, source, feedVersion }, 'loader failed');
+        reject(new Error(`loader exited with code ${code}`));
       }
     });
   });

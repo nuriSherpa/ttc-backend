@@ -34,6 +34,8 @@ pub struct Trip {
     pub headsign: Option<String>,
     pub pattern_idx: u32,
     pub n_stops: u32,
+    /// GTFS: None/0 = unknown, 1 = accessible, 2 = not accessible.
+    pub wheelchair_accessible: Option<i16>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +119,10 @@ pub struct Graph {
 
     pub departures_flat: Vec<Departure>,
     pub departures_range: HashMap<(u32, i32), (u32, u32)>,
+    /// `departures_flat` grouped by pattern, built once at load.
+    pub pattern_index: super::pattern_index::PatternIndex,
+    /// Trips grouped into lines for the line-scanning search.
+    pub lines: crate::raptor::scan::Lines,
 
     pub patterns: Vec<Pattern>,
     pub pattern_idx_by_id: HashMap<String, u32>,

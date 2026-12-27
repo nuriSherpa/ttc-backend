@@ -3,8 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ttc-walker:latest
-    container_name: ttc-walker
+    image: projectt-walker:latest
+    container_name: projectt-walker
     restart: unless-stopped
     depends_on:
       postgres:
@@ -14,17 +14,23 @@ services:
       bootstrap:
         condition: service_completed_successfully
     environment:
-      PBF: /state/osm/toronto-extract.osm.pbf
+      PBF: /state/osm/gta.osm.pbf
       CACHE_DIR: /state/cache
-      GTFS_DIR: /state/gtfs
+      GTFS_DIR: /state/cache/gtfs-station
       WALKGRAPH_DIR: /data/walkgraph
       PGHOST: postgres
-      PGUSER: ttc_worker
+      PGUSER: projectt_worker
       PGPASSWORD: ${WORKER_DB_PASSWORD}
-      PGDATABASE: ${POSTGRES_DB:-ttc}
+      PGDATABASE: ${POSTGRES_DB:-projectt}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       TZ: America/Toronto
       WALKER_POLL_INTERVAL_S: '15'
+      PYTHONUNBUFFERED: '1'
+      WALKER_WORKERS: '3'
+      WALK_SAME_SOURCE_RADIUS_M: '150'
+      WALK_STATION_RADIUS_M: '400'
+      WALK_MAX_NO_PATH_PCT: '40'
+      WALKER_STALE_THRESHOLD_MIN: '90'
     volumes:
       - ../../data/osm:/state/osm:ro
       - ../../data/gtfs:/state/gtfs:ro

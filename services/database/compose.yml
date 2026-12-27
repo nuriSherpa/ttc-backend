@@ -5,13 +5,13 @@
 services:
   postgres:
     image: postgres:16
-    container_name: ttc-postgres
+    container_name: projectt-postgres
     restart: unless-stopped
     command: ['postgres', '-c', 'config_file=/etc/postgresql/postgresql.conf']
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-ttc_admin}
+      POSTGRES_USER: ${POSTGRES_USER:-projectt_admin}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: ${POSTGRES_DB:-ttc}
+      POSTGRES_DB: ${POSTGRES_DB:-projectt}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
       RT_DB_PASSWORD: ${RT_DB_PASSWORD:?set RT_DB_PASSWORD in .env}
       WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?set WORKER_DB_PASSWORD in .env}
@@ -33,7 +33,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: ttc-redis
+    container_name: projectt-redis
     restart: unless-stopped
     command:
       - redis-server
@@ -54,7 +54,7 @@ services:
 
   maintainer:
     build: ./maintainer
-    container_name: ttc-maintainer
+    container_name: projectt-maintainer
     restart: unless-stopped
     depends_on:
       postgres:
@@ -63,22 +63,27 @@ services:
         condition: service_healthy
     environment:
       PGHOST: postgres
-      PGUSER: ${POSTGRES_USER:-ttc_admin}
+      PGUSER: ${POSTGRES_USER:-projectt_admin}
       PGPASSWORD: ${POSTGRES_PASSWORD}
-      PGDATABASE: ${POSTGRES_DB:-ttc}
-      DATABASE_URL: dbname=${POSTGRES_DB:-ttc}
+      PGDATABASE: ${POSTGRES_DB:-projectt}
+      DATABASE_URL: dbname=${POSTGRES_DB:-projectt}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       TZ: America/Toronto
       UPDATE_CHECK_HOURS: ${UPDATE_CHECK_HOURS:-1}
       MAINTAIN_HOURS: ${MAINTAIN_HOURS:-6}
       ACTIVATE_DAYS_BEFORE_START: ${ACTIVATE_DAYS_BEFORE_START:-0}
       GTFS_DIR: /data/gtfs
+      GTFS_DATA_DIR: /data
       WALKER_ENABLED: ${WALKER_ENABLED:-true}
       WALKER_TIMEOUT_MS: ${WALKER_TIMEOUT_MS:-7200000}
+      GO_API_KEY: ${GO_API_KEY}
     volumes:
       - ./tools:/tools:ro
       - maintainer_state:/state
       - ../../data:/data
+      - ./maintainer/feeds.json:/config/feeds.json:ro
+      - ./maintainer/map-datasets.json:/config/map-datasets.json:ro
+      - map_data:/map-data
     healthcheck:
       test: ['CMD', 'node', '/app/healthcheck.js']
       interval: 1m
@@ -94,9 +99,9 @@ services:
         condition: service_healthy
     environment:
       PGHOST: postgres
-      PGUSER: ${POSTGRES_USER:-ttc_admin}
+      PGUSER: ${POSTGRES_USER:-projectt_admin}
       PGPASSWORD: ${POSTGRES_PASSWORD}
-      DATABASE_URL: dbname=${POSTGRES_DB:-ttc}
+      DATABASE_URL: dbname=${POSTGRES_DB:-projectt}
     volumes:
       - ../../data:/data:ro
       - ./tools:/tools:ro
@@ -111,9 +116,9 @@ services:
         condition: service_healthy
     environment:
       PGHOST: postgres
-      PGUSER: ${POSTGRES_USER:-ttc_admin}
+      PGUSER: ${POSTGRES_USER:-projectt_admin}
       PGPASSWORD: ${POSTGRES_PASSWORD}
-      PGDATABASE: ${POSTGRES_DB:-ttc}
+      PGDATABASE: ${POSTGRES_DB:-projectt}
     volumes:
       - ./postgres/init:/schema:ro
       - ./tools:/tools:ro
@@ -122,16 +127,16 @@ services:
 
   bootstrap:
     image: postgres:16
-    container_name: ttc-bootstrap
+    container_name: projectt-bootstrap
     restart: 'no'
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       PGHOST: postgres
-      PGUSER: ${POSTGRES_USER:-ttc_admin}
+      PGUSER: ${POSTGRES_USER:-projectt_admin}
       PGPASSWORD: ${POSTGRES_PASSWORD}
-      PGDATABASE: ${POSTGRES_DB:-ttc}
+      PGDATABASE: ${POSTGRES_DB:-projectt}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
       RT_DB_PASSWORD: ${RT_DB_PASSWORD:?set RT_DB_PASSWORD in .env}
       WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?set WORKER_DB_PASSWORD in .env}

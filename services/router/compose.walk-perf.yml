@@ -1,0 +1,10 @@
+# Merge with the main Compose file. Walk pruning defaults on, profiling and build experiments off.
+services:
+  router:
+    build:
+      args:
+        ROUTER_PROFILE: ${ROUTER_PROFILE:-release}
+    environment:
+      LD_PRELOAD: "${ROUTER_ALLOCATOR:-}"
+      WALK_PROFILE_MS: "${WALK_PROFILE_MS:-}"
+      ROUTER_SKIP_PROVEN_WALKS: "${ROUTER_SKIP_PROVEN_WALKS:-1}"

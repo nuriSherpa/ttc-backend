@@ -26,8 +26,8 @@ done
 [[ ! -d "$FOLDER" ]] && { echo "folder not found: $FOLDER" >&2; exit 1; }
 
 PGHOST="${PGHOST:-postgres}"
-PGUSER="${PGUSER:-ttc_admin}"
-PGDATABASE="${PGDATABASE:-ttc}"
+PGUSER="${PGUSER:-projectt_admin}"
+PGDATABASE="${PGDATABASE:-projectt}"
 
 mapfile -t FILES < <(find "$FOLDER" -maxdepth 1 -type f -name '*.sql' | sort)
 [[ ${#FILES[@]} -eq 0 ]] && { echo "no .sql files in $FOLDER" >&2; exit 1; }

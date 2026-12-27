@@ -9,12 +9,25 @@ use serde::Serialize;
 
 use crate::walk::types::WalkBreakdown;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_zero_i32(n: &i32) -> bool {
+    *n == 0
+}
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
 /// Top-level response for a single journey.
 ///
 /// `total_seconds == total_transit_seconds + total_wait_seconds
 ///                  + total_walk_seconds` (plus any dwells, empty for Layer 6).
 #[derive(Debug, Clone, Serialize)]
 pub struct JourneyResponse {
+    /// How long the rider can leave later and still catch the first vehicle.
+    #[serde(skip_serializing_if = "is_zero_u32", default)]
+    pub lead_s: u32,
     pub legs: Vec<ResponseLeg>,
 
     pub depart_at: DateTime<Utc>,
@@ -44,6 +57,10 @@ pub struct JourneyResponse {
 
     /// Empty until Layer 6.5 (waypoints).
     pub waypoint_arrivals: Vec<WaypointArrival>,
+
+    /// Alert notices scoped to the routes/shuttles this journey actually uses.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub warnings: Vec<String>,
 
     /// Whole-route polyline: all leg shapes concatenated in order.
     /// Empty vec means no shape data — frontend can fall back to
@@ -108,6 +125,21 @@ pub struct WalkLeg {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TransitLeg {
+    /// GTFS trip wheelchair_accessible: 1 yes, 2 no, 0/None unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wheelchair: Option<i16>,
+    /// Boarding time came from a live prediction.
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub live: bool,
+    /// Live boarding time minus scheduled, seconds (late is positive).
+    #[serde(skip_serializing_if = "is_zero_i32", default)]
+    pub delay_s: i32,
+    /// Static timetable pattern; the client slices its shape with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_id: Option<String>,
+    /// The next trips of the same route (filled for the final journeys only).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub next: Vec<crate::journey::next_dep::NextDep>,
     pub route: RouteInfo,
     pub trip_id: String,
     pub headsign: String,
@@ -128,6 +160,11 @@ pub struct TransitLeg {
     /// Historical on-time score (0-100) for this route at this hour.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reliability_pct: Option<f32>,
+
+
+        /// Service alerts for this leg's route, evaluated at this leg's time.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub alerts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

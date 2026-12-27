@@ -1,0 +1,298 @@
+{
+  "region": "gta",
+  "datasets": [
+    {
+      "id": "osm_ontario",
+      "enabled": true,
+      "purpose": "basemap",
+      "check_interval_hours": 168,
+      "keep_versions": 1,
+      "resolver": {
+        "type": "direct",
+        "url": "https://download.geofabrik.de/north-america/canada/ontario/ontario-latest.osm.pbf",
+        "checksum_url": "https://download.geofabrik.de/north-america/canada/ontario/ontario-latest.osm.pbf.md5",
+        "checksum_algo": "md5"
+      },
+      "validate": {
+        "type": "pbf",
+        "min_bytes": 209715200
+      }
+    },
+    {
+      "id": "statcan_nar",
+      "enabled": true,
+      "purpose": "addresses",
+      "check_interval_hours": 168,
+      "keep_versions": 1,
+      "resolver": {
+        "type": "direct",
+        "url": "https://www150.statcan.gc.ca/n1/pub/46-26-0002/2022001/202606.zip"
+      },
+      "validate": {
+        "type": "zip",
+        "min_bytes": 500000000
+      }
+    },
+    {
+      "id": "toronto_addresses",
+      "enabled": true,
+      "purpose": "addresses",
+      "check_interval_hours": 24,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "ckan",
+        "base_url": "https://ckan0.cf.opendata.inter.prod-toronto.ca",
+        "package": "address-points-municipal-toronto-one-address-repository",
+        "prefer_format": "csv",
+        "name_contains": "4326"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 50000000
+      }
+    },
+    {
+      "id": "durham_addresses",
+      "enabled": true,
+      "purpose": "addresses",
+      "check_interval_hours": 168,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://maps.durham.ca/arcgis/rest/services/Open_Data/Durham_OpenData/MapServer/0",
+        "edit_field": "EDIT_DATE"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "durham_roads",
+      "enabled": true,
+      "purpose": "roads",
+      "check_interval_hours": 168,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://maps.durham.ca/arcgis/rest/services/Open_Data/Durham_OpenData/MapServer/17",
+        "edit_field": "EDIT_DATE"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "durham_buildings",
+      "enabled": false,
+      "purpose": "buildings",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://maps.durham.ca/arcgis/rest/services/Open_Data/Durham_OpenData/MapServer/25"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "york_addresses",
+      "enabled": true,
+      "purpose": "addresses",
+      "check_interval_hours": 168,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://ww8.yorkmaps.ca/arcgis/rest/services/OpenData/Location/MapServer/0",
+        "edit_field": "MODDATE"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "york_roads",
+      "enabled": true,
+      "purpose": "roads",
+      "check_interval_hours": 168,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://ww8.yorkmaps.ca/arcgis/rest/services/OpenData/Transportation/MapServer/1"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "york_buildings",
+      "enabled": false,
+      "purpose": "buildings",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://ww8.yorkmaps.ca/arcgis/rest/services/OpenData/Structures/MapServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "brampton_addresses",
+      "enabled": true,
+      "purpose": "addresses",
+      "check_interval_hours": 168,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://maps1.brampton.ca/arcgis/rest/services/COB/OpenData_Address_Points/MapServer/14"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "brampton_streets",
+      "enabled": true,
+      "purpose": "roads",
+      "check_interval_hours": 168,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://maps1.brampton.ca/arcgis/rest/services/COB/Common/MapServer/1"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "brampton_sidewalks",
+      "enabled": true,
+      "purpose": "sidewalks",
+      "check_interval_hours": 168,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://services3.arcgis.com/rl7ACuZkiFsmDA2g/arcgis/rest/services/Sidewalks/FeatureServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "brampton_buildings",
+      "enabled": false,
+      "purpose": "buildings",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://services3.arcgis.com/rl7ACuZkiFsmDA2g/arcgis/rest/services/Building_Footprints/FeatureServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "brampton_trails",
+      "enabled": true,
+      "purpose": "trails",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://services3.arcgis.com/rl7ACuZkiFsmDA2g/arcgis/rest/services/Planning_Parks/FeatureServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "milton_addresses",
+      "enabled": true,
+      "purpose": "addresses",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://api.milton.ca/arcgis/rest/services/Datasets/Address_Pts/MapServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "milton_roads",
+      "enabled": true,
+      "purpose": "roads",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://api.milton.ca/arcgis/rest/services/Datasets/Roads/MapServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "milton_sidewalks",
+      "enabled": true,
+      "purpose": "sidewalks",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://api.milton.ca/arcgis/rest/services/Datasets/Sidewalks/MapServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "milton_trails",
+      "enabled": true,
+      "purpose": "trails",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://api.milton.ca/arcgis/rest/services/Datasets/Trails/MapServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    },
+    {
+      "id": "milton_buildings",
+      "enabled": false,
+      "purpose": "buildings",
+      "check_interval_hours": 720,
+      "keep_versions": 2,
+      "resolver": {
+        "type": "arcgis_layer",
+        "layer_url": "https://api.milton.ca/arcgis/rest/services/Datasets/Buildings/MapServer/0"
+      },
+      "validate": {
+        "type": "any",
+        "min_bytes": 10000
+      }
+    }
+  ]
+}

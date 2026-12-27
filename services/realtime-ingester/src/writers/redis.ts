@@ -1,22 +1,31 @@
 import type { Redis } from 'ioredis';
 import type { Pool } from 'pg';
 
-const LIVE_TTL_S = 45;
+// Must outlive at least two cycles, or keys vanish between publishes. Cycles are 60-70 s
+// today, so 150. Set LIVE_TTL_S=45 once the cycle is down to about 15 s.
+const LIVE_TTL_S = Number(process.env.LIVE_TTL_S) || 150;
 const MAX_PER_STOP = 8;
 const SEG_TTL_S = 3600;
 const SEG_MAX_SAMPLES = 20;
 const ALERTS_TTL_S = 120;
 
 const VEHICLES_SQL = `
-SELECT vehicle_id, trip_id, route_id, direction_id, lat, lon, bearing, speed_mps,
+SELECT source, vehicle_id, trip_id, route_id, direction_id, lat, lon, bearing, speed_mps,
        current_stop_id, current_stop_sequence,
        current_status, occupancy, current_ordinal, stops_remaining, service_state,
        extract(epoch FROM vehicle_ts)::bigint AS vehicle_ts
 FROM rt.vehicle_latest
 WHERE received_at > now() - interval '2 minutes'
+  AND (quality IS NULL OR quality NOT IN ('stale','no_position')) -- NULL until the new ingester runs
 `;
 
 // One row per (stop, trip) in the next hour, with LIVE / EST / sched resolved.
+//
+// Two plausibility guards protect against wrong-day matches:
+//   * carry: a carried delay is only used when it is under 1 hour (a match
+//     against the wrong service day gives about +24 hours and would show the
+//     bus arriving tomorrow, dropping it from this stop's list).
+//   * final: nothing more than 3 hours out is ever shown.
 const ARRIVALS_SQL = `
 WITH win AS (
   SELECT d.stop_id, d.trip_id, d.service_date, d.ordinal, d.stop_sequence, d.departs_at,
@@ -24,7 +33,7 @@ WITH win AS (
   FROM ref.departures d
   JOIN ref.trips t ON t.trip_id = d.trip_id
   WHERE d.boardable
-    AND d.service_date BETWEEN ops.today() - 1 AND ops.today()
+    AND d.service_date BETWEEN ops.today() - 1 AND ops.today() + 1
     AND d.departs_at BETWEEN now() - interval '5 minutes' AND now() + interval '60 minutes'
 ),
 carry AS (
@@ -36,7 +45,15 @@ carry AS (
     ON d.trip_id = e.trip_id AND d.service_date = e.service_date
    AND d.stop_sequence = e.stop_sequence
   WHERE e.predicted_at > now() - interval '60 seconds'
+    AND abs(EXTRACT(EPOCH FROM (e.predicted_at - d.departs_at))) < 3600
   ORDER BY e.trip_id, e.service_date, e.stop_sequence DESC
+),
+veh AS ( -- one vehicle per trip, so two vehicles on a trip can't duplicate an arrival
+  SELECT DISTINCT ON (trip_id) trip_id, vehicle_id, service_state, current_ordinal
+  FROM rt.vehicle_latest
+  WHERE trip_id IS NOT NULL AND received_at > now() - interval '2 minutes'
+    AND (quality IS NULL OR quality <> 'stale')
+  ORDER BY trip_id, vehicle_ts DESC NULLS LAST
 ),
 joined AS (
   SELECT w.*, e.predicted_at, c.delay,
@@ -50,8 +67,7 @@ joined AS (
   LEFT JOIN carry c
     ON c.trip_id = w.trip_id AND c.service_date = w.service_date
    AND c.live_seq < w.stop_sequence
-  LEFT JOIN rt.vehicle_latest v
-    ON v.trip_id = w.trip_id AND v.received_at > now() - interval '2 minutes'
+  LEFT JOIN veh v ON v.trip_id = w.trip_id
   LEFT JOIN ref.departures d1
     ON d1.service_date = w.service_date AND d1.trip_id = w.trip_id AND d1.ordinal = 1
   WHERE NOT (COALESCE(v.service_state,'') = 'in_service'
@@ -59,6 +75,12 @@ joined AS (
     AND COALESCE(v.service_state,'') <> 'finished'
     AND NOT (COALESCE(v.service_state,'') = 'not_started'
              AND d1.departs_at < now() - interval '10 minutes')
+    AND NOT EXISTS (SELECT 1 FROM rt.v_trip_cancelled x
+                    WHERE x.trip_id = w.trip_id AND x.service_date = w.service_date)
+    AND NOT EXISTS (SELECT 1 FROM rt.stop_eta k
+                    WHERE k.trip_id = w.trip_id AND k.service_date = w.service_date
+                      AND k.stop_sequence = w.stop_sequence AND k.is_skipped
+                      AND k.received_at > now() - interval '2 minutes')
 ),
 final AS (
   SELECT stop_id, route_id, headsign, vehicle_id,
@@ -75,6 +97,7 @@ SELECT stop_id, route_id, headsign, vehicle_id, src, stops_away,
        extract(epoch FROM best_at)::bigint AS at
 FROM final
 WHERE best_at > now() - interval '60 seconds'
+  AND best_at < now() + interval '3 hours'
 ORDER BY stop_id, best_at
 `;
 
@@ -86,8 +109,7 @@ const ALERTS_SQL = `
          e.route_id, e.stop_id, e.direction_id
   FROM rt.alert a
   LEFT JOIN rt.alert_informed_entity e ON e.alert_id = a.alert_id
-  WHERE (a.active_from IS NULL OR a.active_from <= now() + interval '10 minutes')
-    AND (a.active_until IS NULL OR a.active_until >= now() - interval '5 minutes')
+  WHERE (a.active_until IS NULL OR a.active_until > now()) AND a.status = 'active'
   ORDER BY a.alert_id, e.ordinal
 `;
 
@@ -115,7 +137,8 @@ interface VehicleSnapshot {
 }
 
 const lastVehicle = new Map<string, VehicleSnapshot>();
-const segSamples = new Map<string, number[]>(); // key → rolling samples
+const segSamples = new Map<string, { samples: number[]; last: number }>();
+let lastStops = new Set<string>(); // stops published last cycle
 
 export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> {
   const t0 = Date.now();
@@ -138,11 +161,15 @@ export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> 
       'EX',
       LIVE_TTL_S,
     );
-    if (v.lat != null && v.lon != null) geoArgs.push(v.lon, v.lat, v.vehicle_id);
+    // GEOADD rejects the whole batch if any one coordinate is out of range.
+    if (v.lat != null && v.lon != null && Math.abs(v.lat) <= 85.05 && Math.abs(v.lon) <= 180) {
+      geoArgs.push(v.lon, v.lat, v.vehicle_id);
+    }
   }
   if (geoArgs.length > 0) {
     p.del('geo:vehicles:tmp');
     p.geoadd('geo:vehicles:tmp', ...geoArgs);
+    p.expire('geo:vehicles:tmp', LIVE_TTL_S); // RENAME keeps the TTL
     p.rename('geo:vehicles:tmp', 'geo:vehicles');
   } else {
     p.del('geo:vehicles');
@@ -204,10 +231,10 @@ export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> 
           }).format(new Date(prev.since * 1000)),
         );
         const key = `${prev.route_id}:${prev.stop_id}:${stopId}:${hour}`;
-        const samples = segSamples.get(key) ?? [];
+        const samples = segSamples.get(key)?.samples ?? [];
         samples.push(travel_s);
         if (samples.length > SEG_MAX_SAMPLES) samples.shift();
-        segSamples.set(key, samples);
+        segSamples.set(key, { samples, last: nowS });
       }
     }
 
@@ -228,7 +255,11 @@ export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> 
 
   // Write running medians + p90 for each segment. Skip segments with <3 samples.
   let segments = 0;
-  for (const [key, samples] of segSamples) {
+  for (const [key, { samples, last }] of segSamples) {
+    if (nowS - last > SEG_TTL_S) {
+      segSamples.delete(key); // no new observation for an hour: let the key expire
+      continue;
+    }
     if (samples.length < 3) continue;
     const sorted = [...samples].sort((a, b) => a - b);
     const med = sorted[Math.floor(sorted.length / 2)]!;
@@ -239,6 +270,7 @@ export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> 
 
   // --- arrivals: one self-contained blob per stop ---
   let stops = 0;
+  const nowStops = new Set<string>();
   let curStop: string | null = null;
   let list: unknown[] = [];
   const flush = () => {
@@ -250,6 +282,7 @@ export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> 
         LIVE_TTL_S,
       );
       stops++;
+      nowStops.add(curStop);
     }
   };
   for (const r of arr.rows) {
@@ -270,6 +303,8 @@ export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> 
     }
   }
   flush();
+  // A stop with nothing left to show must not keep its old list until the TTL runs out.
+  for (const s of lastStops) if (!nowStops.has(s)) p.del(`arr:${s}`);
 
   // --- alerts (feeds the router's Layer 3) ---
   const alertMap = new Map<
@@ -328,11 +363,12 @@ export async function writeRedis(redis: Redis, pg: Pool): Promise<PublishStats> 
       alerts: alertList.length,
     }),
     'EX',
-    60,
+    LIVE_TTL_S,
   );
 
   const res = await p.exec();
   const errors = (res ?? []).filter(([err]) => err).length;
+  lastStops = nowStops;
 
   return {
     vehicles: veh.rowCount ?? 0,

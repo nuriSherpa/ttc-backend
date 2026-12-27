@@ -5,9 +5,14 @@ INTERVAL="${WALKER_POLL_INTERVAL_S:-15}"
 CACHE_DIR="${CACHE_DIR:-/state/cache}"
 WALKGRAPH_DIR="${WALKGRAPH_DIR:-/data/walkgraph}"
 STAMP_FILE="${WALKGRAPH_DIR}/.export-stamp"
+# ─── PATCHED: how long a 'running' row may sit before we assume the walker
+# was killed mid-run and reap it to 'failed'. Healthy builds finish in
+# 3-5 min; 30 min is a safe floor. Override via env if needed.
+STALE_THRESHOLD_MIN="${WALKER_STALE_THRESHOLD_MIN:-30}"
 
 echo "walker: polling every ${INTERVAL}s"
 echo "walker: cache=${CACHE_DIR}  walkgraph=${WALKGRAPH_DIR}"
+echo "walker: stale-run threshold=${STALE_THRESHOLD_MIN}m"
 
 # ------------------------------------------------------------------
 # THE EXPORT FUNCTION
@@ -57,28 +62,46 @@ maybe_export || true
 # 2. THE POLLING LOOP
 # ------------------------------------------------------------------
 while true; do
+  # ─── PATCHED: reap orphaned 'running' rows ────────────────────────
+  # If the walker is killed mid-run (docker restart, OOM, crash before
+  # mark_failed), the row stays at status='running' forever, and the
+  # 'pending' query below never matches it again. Self-heal after
+  # ${STALE_THRESHOLD_MIN} minutes. On next merge, the maintainer's
+  # waitForWalkBuild will time out and trigger a fresh attempt, which
+  # this reap makes possible instead of leaving the row silently stuck.
+  #
+  # 2>/dev/null || true: never fail the loop on a transient DB hiccup.
+  psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -tAc \
+    "UPDATE ops.walk_build
+     SET status='failed',
+         finished_at=now(),
+         error=COALESCE(error, 'reaped: stale running (walker restarted mid-run)')
+     WHERE status='running'
+       AND started_at < now() - interval '${STALE_THRESHOLD_MIN} minutes'" \
+    2>/dev/null || true
+  # ──────────────────────────────────────────────────────────────────
+
   # Ask Postgres if there is a pending build
   FEED="$(psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -tAc \
     "SELECT feed_version FROM ops.walk_build
      WHERE status = 'pending'
      ORDER BY requested_at LIMIT 1" 2>/dev/null || true)"
 
-  if [[ -n "${FEED:-}" ]]; then
-    echo "walker: picking up feed ${FEED}"
-    
-    # Run the heavy Python precompute
-    if python3 /app/walk_build.py --feed "$FEED"; then
-      echo "walker: feed ${FEED} done"
-      
-      # ------------------------------------------------------------------
-      # 3. TRIGGER AFTER A BUILD (The real trigger you want)
-      # ------------------------------------------------------------------
-      # walk_build.py just updated the .pkl cache, so the mtime changed.
-      # maybe_export will detect this and run the export.
+  if ! SNAP="$(psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -tAc \
+    "SELECT snapshot_id FROM ops.walk_build
+     WHERE status = 'pending'
+     ORDER BY requested_at LIMIT 1" 2>&1)"; then
+    echo "walker: poll query failed: ${SNAP}" >&2
+    SNAP=""
+  fi
+
+  if [[ -n "${SNAP:-}" ]]; then
+    echo "walker: picking up snapshot ${SNAP}"
+    if python3 /app/walk_build.py --snapshot "$SNAP"; then
+      echo "walker: snapshot ${SNAP} done"
       maybe_export || true
-      
     else
-      echo "walker: feed ${FEED} FAILED (walk_build.py logged reason)" >&2
+      echo "walker: snapshot ${SNAP} FAILED (walk_build.py logged reason)" >&2
     fi
   fi
   

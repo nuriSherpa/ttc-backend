@@ -1,5 +1,5 @@
 -- Database health check: one PASS / FAIL / WARN line per check.
---   docker compose exec -T postgres psql -U ttc_admin -d ttc < services/database/tools/check_db.sql
+--   docker compose exec -T postgres psql -U projectt_admin -d projectt < services/database/tools/check_db.sql
 -- FAIL = something is missing or wrong.  WARN = not an error (e.g. realtime not running yet).
 \pset footer off
 WITH c(area, name, must, ok, detail) AS (
@@ -39,8 +39,8 @@ WITH c(area, name, must, ok, detail) AS (
                      AND indexname IN ('alert_active_period_alert_idx','alert_informed_alert_idx')), ''
   UNION ALL SELECT 'structure','alert dedup unique index exists', true,
          to_regclass('rt.alert_informed_unique_idx') IS NOT NULL, ''
-  UNION ALL SELECT 'structure','roles ttc_app and ttc_rt exist', true,
-         (SELECT count(*) FROM pg_roles WHERE rolname IN ('ttc_app','ttc_rt')) = 2, ''
+  UNION ALL SELECT 'structure','roles projectt_app and projectt_rt exist', true,
+         (SELECT count(*) FROM pg_roles WHERE rolname IN ('projectt_app','projectt_rt')) = 2, ''
   UNION ALL SELECT 'structure','today''s rt partition + default exist', true,
          to_regclass('rt.vehicle_samples_' || to_char(ops.today(),'YYYYMMDD')) IS NOT NULL
          AND to_regclass('rt.vehicle_samples_default') IS NOT NULL, ''

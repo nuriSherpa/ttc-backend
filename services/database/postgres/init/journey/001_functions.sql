@@ -12,19 +12,19 @@ BEGIN;
 ALTER TABLE app.journey ENABLE ROW LEVEL SECURITY;
 ALTER TABLE app.journey FORCE ROW LEVEL SECURITY;
 
-CREATE POLICY owner_all ON app.journey FOR ALL TO ttc_app
+CREATE POLICY owner_all ON app.journey FOR ALL TO projectt_app
   USING (user_id = app.current_user_id())
   WITH CHECK (user_id = app.current_user_id());
 
-CREATE POLICY worker_all ON app.journey FOR ALL TO ttc_worker
+CREATE POLICY worker_all ON app.journey FOR ALL TO projectt_worker
   USING (true) WITH CHECK (true);
 
 -- ----------------------------------------------------------------------------
 -- Grants
 -- ----------------------------------------------------------------------------
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON app.journey TO ttc_app;
-GRANT ALL ON app.journey TO ttc_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.journey TO projectt_app;
+GRANT ALL ON app.journey TO projectt_worker;
 
 -- ----------------------------------------------------------------------------
 -- app.start_journey — idempotent on (user_id, preview_id) among active rows.

@@ -11,7 +11,7 @@ async function main() {
 
   const pgPool = new pg.Pool({
     connectionString: cfg.DATABASE_URL,
-    max: 4,
+    max: 8,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
   });
@@ -44,7 +44,7 @@ async function main() {
 
   const started = Date.now();
   try {
-    await runCycle(pgPool, redis, cfg, logger);
+    await runCycle(pgPool, redis, cfg, logger, true);
     logger.info({ totalMs: Date.now() - started }, 'ingestor run complete');
     process.exit(0);
   } catch (err) {

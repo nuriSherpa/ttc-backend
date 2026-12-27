@@ -9,6 +9,9 @@ import { ensureStaticExport } from './export/index.js';
 import { runUpdateCheck } from './tasks/update-check.js';
 import { runMaintainTask } from './tasks/maintain.js';
 import { runNightly } from './tasks/nightly.js';
+import { runMapUpdateCheck } from './tasks/map-update-check.js';
+import { exportDelayCells } from './export/delays.js';
+import { buildTransferCandidates } from './export/transfer-candidates.js';
 
 async function safe(label: string, fn: () => Promise<void>, log: ReturnType<typeof makeLogger>) {
   try {
@@ -72,6 +75,19 @@ async function main() {
     }
   }
 
+  if (process.argv.includes('--transfer-candidates')) {
+    const pg = makePool(cfg);
+    try {
+      await waitForPg(pg);
+      await buildTransferCandidates(pg, log);
+      await pg.end();
+      process.exit(0);
+    } catch (err) {
+      log.error({ err: String((err as Error).message) }, 'transfer candidates failed');
+      process.exit(1);
+    }
+  }
+
   // Manual nightly mode: run once, exit. Useful for testing.
   if (process.argv.includes('--nightly')) {
     const pg = makePool(cfg);
@@ -93,7 +109,7 @@ async function main() {
       update_check_hours: cfg.UPDATE_CHECK_HOURS,
       maintain_hours: cfg.MAINTAIN_HOURS,
       activate_days_before_start: cfg.ACTIVATE_DAYS_BEFORE_START,
-      ckan_package: cfg.CKAN_PACKAGE,
+      feeds_file: cfg.FEEDS_FILE,
     },
     'maintainer starting',
   );
@@ -109,9 +125,24 @@ async function main() {
   const redis = getRedis(cfg);
   log.info({}, 'redis client initialised');
 
+  // Map datasets (OSM + addresses). Background only: never blocks startup or GTFS.
+  const mapTick = () => void safe('map-update-check', () => runMapUpdateCheck(cfg, state, log, pg), log);
+  mapTick();
+  setInterval(mapTick, cfg.MAP_TICK_MINUTES * 60_000);
+
   // Run update-check + maintain once at startup, sequentially.
   await safe('update-check', () => runUpdateCheck(cfg, pg, redis, state, log), log);
   await safe('maintain', () => runMaintainTask(pg, state, log), log);
+  const delayCells = () =>
+    safe(
+      'delay-cells',
+      async () => {
+        await exportDelayCells(pg, redis, log);
+      },
+      log,
+    );
+  await delayCells();
+  setInterval(delayCells, 5 * 60_000);
   await heartbeat(cfg);
 
   // ----- Scheduled tasks -----
@@ -155,9 +186,6 @@ async function main() {
     void safe('nightly', () => runNightly(pg, state, log), log);
     setInterval(() => void safe('nightly', () => runNightly(pg, state, log), log), 24 * 3_600_000);
   }, untilNightly);
-
-  // Heartbeat every minute for healthcheck.
-  setInterval(() => heartbeat(cfg), 60_000);
 
   // Graceful shutdown.
   const shutdown = async (sig: string) => {

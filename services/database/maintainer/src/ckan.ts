@@ -35,12 +35,13 @@ export async function findGtfsResource(
   pkg: string,
   resourceNameFilter: string | undefined,
   log: Logger,
+  base: string = CKAN_BASE,
 ): Promise<GtfsResource | null> {
-  const url = `${CKAN_ENDPOINT}?id=${encodeURIComponent(pkg)}`;
+  const url = `${base}/api/3/action/package_show?id=${encodeURIComponent(pkg)}`;
   log.debug({ url }, 'querying ckan');
 
   const r = await fetch(url, {
-    headers: { Accept: 'application/json', 'User-Agent': 'ttc-maintainer/0.1' },
+    headers: { Accept: 'application/json', 'User-Agent': 'projectt-maintainer/0.1' },
   });
   if (!r.ok) throw new Error(`CKAN HTTP ${r.status}`);
 

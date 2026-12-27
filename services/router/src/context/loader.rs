@@ -18,8 +18,13 @@ pub struct PlanFilters {
     pub preset: Option<String>,
     pub max_walk_m: Option<i32>,
     pub max_transfers: Option<i16>,
+    #[serde(alias = "wheelchair_accessible")]   // ✅ added here
     pub wheelchair_mode: Option<bool>,
     pub avoid_stairs: Option<bool>,
+    pub prefer_subway: Option<bool>,
+    pub transfer_sensitivity: Option<String>,
+    pub avoid_crowding: Option<bool>,
+    pub minimize_wait: Option<bool>,
     /// Override boarding safety margin (seconds). Preset defaults apply
     /// first (60s balanced/fastest/less_wait, 90s reliable/comfort,
     /// 120s accessible). Explicit value always wins.
@@ -39,10 +44,14 @@ pub struct UserPrefs {
     pub prefer_fewer_transfers: bool,
     pub timezone: String,
     /// Safety buffer between arriving at a stop and boarding. Skipped when
-    /// the user is already at the stop (0s origin walk). Guards against
+    /// transfers only (the origin stop uses a fixed buffer in raptor.rs). Guards against
     /// planning 5-15s connections that users miss in practice.
     pub min_connection_s: i64,
+    /// Rank journeys that wait less at stops higher. On by default.
+    #[serde(default = "default_true")]
+    pub minimize_wait: bool,
 }
+
 
 impl Default for UserPrefs {
     fn default() -> Self {
@@ -58,6 +67,7 @@ impl Default for UserPrefs {
             prefer_fewer_transfers: true,
             timezone: "America/Toronto".into(),
             min_connection_s: 60,
+            minimize_wait: true,
         }
     }
 }
@@ -90,6 +100,10 @@ impl ServiceDay {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 pub struct CtxLoader {
     pg: PgPool,
     redis: ConnectionManager,
@@ -109,7 +123,17 @@ impl CtxLoader {
         depart_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<RoutingContext> {
         let mut user = if let Some(uid) = user_id {
-            self.load_user_prefs(uid).await.unwrap_or_default()
+            match self.load_user_prefs(uid).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(
+                        %uid,
+                        error = %e,
+                        "prefs load failed; using defaults (saved accessibility settings NOT applied)"
+                    );
+                    UserPrefs::default()
+                }
+            }
         } else {
             UserPrefs::default()
         };
@@ -134,13 +158,19 @@ impl CtxLoader {
             }
         }
 
+        // less_wait / fastest imply minimising waiting at stops.
+        if matches!(filters.preset.as_deref(), Some("less_wait") | Some("fastest")) {
+            user.minimize_wait = true;
+        }
+
         // ── Explicit filter overrides (highest priority) ──
         if let Some(v) = filters.max_walk_m { user.max_walk_m = v; }
         if let Some(v) = filters.max_transfers { user.max_transfers = v; }
         if let Some(v) = filters.wheelchair_mode { user.wheelchair_mode = v; }
         if let Some(v) = filters.avoid_stairs { user.avoid_stairs = v; }
+        if let Some(v) = filters.minimize_wait { user.minimize_wait = v; }
         if let Some(v) = filters.min_connection_s {
-            user.min_connection_s = v.max(0);
+            user.min_connection_s = v.clamp(0, 600);
         }
 
         let depart_at = depart_at.unwrap_or_else(Utc::now);
@@ -172,7 +202,7 @@ impl CtxLoader {
         let cache_key = format!("user:prefs:{}", user_id);
 
         let mut r = self.redis.clone();
-        if let Ok(cached) = r.get::<_, String>(&cache_key).await {
+        if let Ok(Some(cached)) = r.get::<_, Option<String>>(&cache_key).await {
             if let Ok(p) = serde_json::from_str::<UserPrefs>(&cached) {
                 return Ok(p);
             }
@@ -218,6 +248,7 @@ impl CtxLoader {
             prefer_fewer_transfers: row.8,
             timezone: row.9,
             min_connection_s: 60,
+            minimize_wait: true,
         };
 
         if let Ok(serialized) = serde_json::to_string(&prefs) {

@@ -67,7 +67,7 @@ C=$(curl -s -o /dev/null -w "%{http_code}" -H "$H" "$BASE?lon=-79.3")
 
 echo ""
 echo "═══ Cross-check vs Redis GEOSEARCH ═══"
-REDIS_IDS=$(docker exec ttc-redis sh -c 'redis-cli --no-auth-warning -a "$REDISCLI_AUTH" GEOSEARCH geo:stops FROMLONLAT -79.281812 43.716438 BYRADIUS 300 M ASC WITHDIST COUNT 15' | awk 'NR%2==1' | sort | tr '\n' ' ')
+REDIS_IDS=$(docker exec projectt-redis sh -c 'redis-cli --no-auth-warning -a "$REDISCLI_AUTH" GEOSEARCH geo:stops FROMLONLAT -79.281812 43.716438 BYRADIUS 300 M ASC WITHDIST COUNT 15' | awk 'NR%2==1' | sort | tr '\n' ' ')
 MEM_IDS=$(echo "$IDS" | tr ' ' '\n' | sort | tr '\n' ' ')
 echo "  In-memory stops: $MEM_IDS"
 echo "  Redis stops:     $REDIS_IDS"

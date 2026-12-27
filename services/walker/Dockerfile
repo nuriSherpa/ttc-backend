@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /deps
 COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt "osmium>=4.0,<5" "shapely>=2.0,<3"
 
 # Runtime stage
 FROM python:3.11-slim-bookworm
